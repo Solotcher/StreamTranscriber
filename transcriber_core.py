@@ -171,7 +171,10 @@ def verify_transcript(txt: Path, video_stem: str, duration_sec: float | None) ->
     footer = _footer_count(lines)
     if footer != len(stamps):
         issues.append(f"푸터 세그먼트 수 불일치 (푸터={footer} / 실제={len(stamps)})")
-    if stamps:
+    if not stamps:
+        if duration_sec is not None and duration_sec >= 60:
+            issues.append("세그먼트 없음 — 음성 미검출 또는 오디오 유실 (커버리지 판정 불가)")
+    else:
         issues.extend(_stamp_issues(stamps, duration_sec))
     return VerifyResult(not issues, issues)
 

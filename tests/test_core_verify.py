@@ -106,3 +106,11 @@ def test_header_wrong_source_name_fails(tmp_path):
     result = verify_transcript(txt, "clip", 400.0)
     assert result.ok is False
     assert any("헤더" in issue for issue in result.issues)
+
+
+def test_zero_segments_with_real_duration_fails(tmp_path):
+    """무음/오디오 유실 영상 — 세그먼트 0개짜리 txt가 '검증 OK'를 받으면 거짓 양성이다."""
+    txt = make_txt(tmp_path, [])
+    result = verify_transcript(txt, "clip", 400.0)
+    assert result.ok is False
+    assert any("세그먼트 없음" in issue for issue in result.issues)
