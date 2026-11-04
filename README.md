@@ -5,4 +5,49 @@ MP4 방송 녹화를 faster-whisper(large-v3)로 한글 타임스탬프 대화 �
 - 설계: `docs/superpowers/specs/2026-11-05-gui-transcriber-design.md`
 - 구현 계획: `docs/superpowers/plans/2026-11-05-gui-transcriber.md`
 
-<!-- 사용법/빌드법 — Task 8에서 완성 -->
+## 사용법
+
+1. `dist\StreamTranscriber.exe` 더블클릭 (Python 설치 불요)
+2. **📁 파일 추가** 또는 **📂 폴더 추가**로 MP4를 목록에 등록 (폴더는 그 안의 mp4 전부)
+3. 모델 선택 — 기본 `large-v3 (고품질)`, 빠른 초안은 `small (빠름)`
+4. **▶ 변환 시작** — 파일마다 진행률·남은 시간이 표시되고, 끝난 파일부터 같은 폴더에 `{영상이름}.txt`로 저장
+5. 완료된 파일은 자동으로 무결성 검증돼 상태에 **검증 OK / FAIL**이 표시됨
+
+중간에 그만두려면 **■ 취소** (현재 파일의 세그먼트 경계에서 안전 중단). 창을 닫으면 확인 창이 뜹니다.
+
+## 상태 표
+
+| 상태 | 의미 |
+|---|---|
+| 대기 | 변환 전 |
+| 변환 중… | 진행률·남은 시간 표시 |
+| 완료 + 검증 OK | 전사 완료 + 무결성 검증 통과 |
+| 검증 FAIL — (사유) | txt는 남지만 문제 발견. **다음 "변환 시작"에서 자동으로 덮어쓰기 재변환됨** |
+| 완료(기존) | 이미 완성본이 있어 스킵됨 (앱을 다시 켜서 같은 파일을 넣어도 스킵) |
+| 취소됨(.part 보존) | 중단됨 — **다음 실행 시 처음부터 재전사** |
+| 실패(사유) | 해당 파일만 실패 처리, 나머지는 계속 진행 |
+
+## 꼭 알아둘 것
+
+- **이어하기는 없습니다.** 취소·중단된 파일은 다음 실행에서 처음부터 다시 변환됩니다 (품질 동일성 계약).
+- txt는 항상 `.txt.part`에 쓰고 완료 시 원자적으로 `.txt`로 이름이 바뀌므로, `.txt`가 있다면 그 파일은 끝까지 쓰인 것입니다.
+- 최초 실행 시 모델이 캐시에 없으면 다운로드됩니다 (large-v3 약 3GB — 이후 캐시 재사용).
+- CPU 변환 실측: 실시간의 약 2.2~2.4배 소요 (6시간 방송 ≈ 2시간 30분). Ryzen 5 5600X 기준.
+- 검증 기준: UTF-8, 헤더/푸터 정합, 타임스탬프 오름차순, 시작 1분 내, 종료 커버리지(원본 길이 −5분), 묵음 갭 10분 이내.
+
+## 빌드 (개발자)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+```
+
+- venv(`.venv`)를 만들고 `requirements.txt`를 설치한 뒤 PyInstaller로 `dist\StreamTranscriber.exe`를 만듭니다.
+- 고정 의존성: `faster-whisper==1.2.1`, `av==15.1.0` (PyAV 16+는 faster-whisper 1.2.1과 비호환 — 올리지 말 것)
+- 재현성: 빌드 시 `requirements-lock.txt`가 갱신됩니다.
+
+## 개발
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/     # 핵심 로직 테스트
+.venv\Scripts\python.exe gui_app.py           # 개발 모드 실행
+```

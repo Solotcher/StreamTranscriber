@@ -47,3 +47,11 @@ TYPE: 구현 태스크 6
 TARGET: gui_app.py(A안 GUI), .tmp/e2e_gui.py(일회성 E2E 러너) — 커밋 35b18d3
 DESCRIPTION: Task 6: tkinter GUI 구현 — 상단(파일/폴더 추가·선택 제거·모델 콤보), 중앙 Treeview(파일명/길이/상태/진행), 하단(전체 진행바·시작/취소·로그). 추가 시 기존 완성본 즉시 검증(완료(기존)/완료(기존·검증FAIL)+실패 stem 등록), 워커 스레드+큐 폴링(100ms), 실행 중 편집 잠금, 세그먼트 경계 취소(.part 보존), 종료 가드(askyesno→join). E2E 2건의 실제 결함 발견·수정: ①워커가 model_combo.get()으로 위젯 접근(RuntimeError: main thread is not in main loop) → 모델 id를 메인 스레드에서 읽어 스레드 인자로 전달하도록 수정 ②E2E 스크립트의 중복 재추가 기대값 오류(무시되므로 기존 행 상태 유지가 정상) → 재시작 시뮬레이션(목록 비움→재추가→완료(기존))으로 검증 변경. 최종 E2E 통과: 실전사(small 모델, 17초 샘플 "[00:00:00] 아이스크림 안녕!", 세그먼트 3, 검증 OK, 진행바 100%), 재시작 판정 완료(기존), 중복 무시. 17초 원본은 사용자가 정리해 absence → 11-03 스모크 사본(.tmp/smoke_target) 사용. 참고: output 폴더가 11-04 신규 녹화로 교체됨(구 녹화+txt는 사용자가 이동한 것으로 추정 — 본 프로젝트와 무관).
 RESULT: 성공 (Task 6 완료 — GUI 실전사 E2E 통과, 38 테스트 무회귀)
+
+[2026-11-05 02:35:00]
+MODEL: GLM-5.3-Flash (z-ai/glm-5.3-flash)
+MCP: write(build.ps1), shell(빌드·프로세스 스모크) / 스킬: executing-plans
+TYPE: 구현 태스크 7
+TARGET: build.ps1, requirements-lock.txt(생성), dist/StreamTranscriber.exe(102.8MB, 미커밋) — 커밋 63e2741
+DESCRIPTION: Task 7: PyInstaller 단일 EXE 빌드 — --onefile --windowed --collect-all 5종(faster_whisper/ctranslate2/tokenizers/av/onnxruntime), uv CPython 3.12 명시, pip freeze lock 생성. 첫 빌드 성공(훅 충돌 없음). 검증: exe 존재·102.8MB, 프로세스 스모크(기동→30초 생존→강제 종료) 통과 — onefile 언팩+Tk 창 생성까지 정상. 빌드 스크립트는 ASCII 전용(작성 채널 리터럴 오염 회피 원칙 적용).
+RESULT: 성공 (Task 7 완료 — EXE 빌드·스모크 통과)
