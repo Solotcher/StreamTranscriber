@@ -6,9 +6,13 @@
 
 from __future__ import annotations
 
+import os
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 MODEL_CHOICES: tuple[tuple[str, str], ...] = (
     ("large-v3 (고품질)", "large-v3"),
@@ -169,3 +173,100 @@ def verify_transcript(txt: Path, video_stem: str, duration_sec: float | None) ->
     if stamps:
         issues.extend(_stamp_issues(stamps, duration_sec))
     return VerifyResult(not issues, issues)
+
+
+@dataclass(frozen=True)
+class TranscribeConfig:
+    """전사 옵션 묶음 — 검증된 파이프라인의 고정값(품질 동일성 계약)이 기본값이다."""
+
+    model_id: str = "large-v3"
+    language: str = "ko"
+    compute_type: str = "int8"
+    beam_size: int = 5
+    cpu_threads: int | None = None
+
+
+@dataclass
+class TranscribeOutcome:
+    """영상 1개의 전사 결과 요약."""
+
+    segment_count: int
+    elapsed_sec: float
+    duration_sec: float
+    cancelled: bool
+
+
+ProgressCB = Callable[[float, float, int], None]
+
+
+def _write_segments(
+    fh: TextIO,
+    segments: object,
+    total_sec: float,
+    on_progress: ProgressCB | None,
+    cancel_event: threading.Event | None,
+) -> tuple[int, bool]:
+    """세그먼트를 순회 기록한다 — (기록 수, 취소 여부).
+
+    빈 텍스트는 건너뛰고, 취소는 세그먼트 경계에서만 확인한다 (완성 계약: 취소 시 footer 미기록).
+    """
+    count = 0
+    for seg in segments:
+        if cancel_event is not None and cancel_event.is_set():
+            return count, True
+        if not seg.text.strip():
+            continue
+        fh.write(format_segment(seg.start, seg.text) + "\n")
+        count += 1
+        if on_progress is not None:
+            on_progress(float(seg.end), total_sec, count)
+    return count, False
+
+
+def transcribe_video(
+    model: object,
+    video: Path,
+    config: TranscribeConfig,
+    on_progress: ProgressCB | None = None,
+    cancel_event: threading.Event | None = None,
+) -> TranscribeOutcome:
+    """영상 1개를 전사해 .txt 완성본을 남긴다 — model은 faster-whisper와 동일 인터페이스면 무엇이든 된다.
+
+    취소 시 .part를 남기고(미완료 계약) txt를 만들지 않는다. 정상 완료만 .part→.txt rename.
+    """
+    started = time.monotonic()
+    partial = partial_path_for(video)
+    segments, info = model.transcribe(
+        str(video),
+        language=config.language,
+        beam_size=config.beam_size,
+        vad_filter=True,
+        condition_on_previous_text=False,
+    )
+    total = float(info.duration or 0)
+    with partial.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(build_header(video.name, config.model_id, config.language, config.compute_type))
+        fh.write("\n\n")
+        count, cancelled = _write_segments(fh, segments, total, on_progress, cancel_event)
+        if not cancelled:
+            fh.write("\n")
+            fh.write(build_footer(count, time.monotonic() - started))
+    if cancelled:
+        return TranscribeOutcome(count, time.monotonic() - started, total, True)
+    partial.replace(transcript_path_for(video))
+    return TranscribeOutcome(count, time.monotonic() - started, total, False)
+
+
+def load_model(config: TranscribeConfig):
+    """faster-whisper 모델을 지연 임포트해 로드한다 (CPU 고정 — 검증된 조합)."""
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise SystemExit("faster-whisper가 설치되어 있지 않습니다: pip install -r requirements.txt") from exc
+    return WhisperModel(
+        config.model_id,
+        device="cpu",
+        compute_type=config.compute_type,
+        cpu_threads=config.cpu_threads or os.cpu_count() or 4,
+        num_workers=1,
+    )

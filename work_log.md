@@ -15,3 +15,11 @@ TYPE: 구현 태스크 1~2
 TARGET: .gitignore/requirements.txt/README(골격)/.venv, transcriber_core.py, tests/test_core_format.py·test_core_queue.py·conftest.py — 커밋 431cc20·e0cce13
 DESCRIPTION: Task 1(스캐폴드): git 초기화(Stream Recorder2 로컬 신원 재사용 — 전역 무변경), .gitignore, requirements 고정(faster-whisper==1.2.1, av==15.1.0), uv CPython 3.12로 .venv 생성 및 의존성 설치 검증(1.2.1/15.1.0/pytest 9.2.0/pyinstaller 6.22.3 — 검증 조합 일치). 계획 대비 venv 생성을 Task 7→Task 1로 앞당김(테스트 실행 필요 — 장부 Ruling). Task 2(TDD): RED(ModuleNotFoundError 확인)→GREEN 19/19. 유니코드 경로 핀 테스트에서 리터럴 오염 발견(한글 자리 가타카나 혼입 — 코드 무결, 작성 채널 문제)→\uXXXX 이스케이프 고정으로 수정 후 통과. 사용자 지시: 원격 푸시 금지(로컬 커밋만 — 장부 Ruling 기록).
 RESULT: 성공 (Task 2 완료 — 19 테스트 통과)
+
+[2026-11-05 01:50:57]
+MODEL: GLM-5.3-Flash (z-ai/glm-5.3-flash)
+MCP: write, edit, shell(venv pytest) / 스킬: executing-plans(태스크 루프), TDD
+TYPE: 구현 태스크 3
+TARGET: transcriber_core.py(검증기 추가), tests/test_core_verify.py — 커밋 6dc0792
+DESCRIPTION: Task 3(TDD): RED(ImportError 확인)→GREEN 30/30. verify_transcript(txt, stem, duration) — part 잔존/UTF-8 strict/헤더 원본명/푸터 세그먼트 수/오름차순/시작 60초/종료 커버리지(duration−300초, duration≥60만)/묵음 갭(600초 한도, duration≥60만) 검사. 검증 헬퍼가 Task 2의 build_header/build_footer/format_segment를 재사용해 리터럴 오염 위험 제거. duration=None(손상 영상)은 커버리지·갭 생략. 11개 테스트 케이스 전부 계획 Expected와 일치 확인.
+RESULT: 성공 (Task 3 완료 — 30 테스트 통과)
