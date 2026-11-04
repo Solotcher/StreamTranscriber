@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 MODEL_CHOICES: tuple[tuple[str, str], ...] = (
@@ -16,6 +18,10 @@ MODEL_CHOICES: tuple[tuple[str, str], ...] = (
 PLAN_TRANSCRIBE = "transcribe"
 PLAN_SKIP = "skip"
 PLAN_RETRANSCRIBE = "retranscribe"
+
+COVERAGE_SLACK_SEC = 300
+MAX_GAP_SEC = 600
+SEG_RE = re.compile(r"^\[(\d{2}):(\d{2}):(\d{2})\] ")
 
 
 def model_id_for(display: str) -> str:
@@ -99,3 +105,67 @@ def plan_for(video: Path, failed_stems: frozenset[str] = frozenset()) -> str:
     if video.stem in failed_stems:
         return PLAN_RETRANSCRIBE
     return PLAN_SKIP
+
+
+@dataclass
+class VerifyResult:
+    """검증 판정 — issues가 비어 있으면 ok."""
+
+    ok: bool
+    issues: list[str]
+
+
+def _stamp_seconds(stamp: tuple[int, int, int]) -> int:
+    """(시, 분, 초) 튜플을 초로 환산한다."""
+    return stamp[0] * 3600 + stamp[1] * 60 + stamp[2]
+
+
+def _footer_count(lines: list[str]) -> int | None:
+    """푸터('# 완료: 세그먼트 N개 ...')에서 N을 읽어 반환한다 (없으면 None)."""
+    footer = next((ln for ln in reversed(lines) if ln.startswith("# 완료:")), None)
+    if footer is None:
+        return None
+    match = re.search(r"세그먼트 (\d+)개", footer)
+    return int(match.group(1)) if match else None
+
+
+def _stamp_issues(stamps: list[tuple[int, int, int]], duration_sec: float | None) -> list[str]:
+    """타임스탬프 파생 검사 — 역순/시작/커버리지/묵음 갭. 짧은 영상(duration<60)은 커버리지·갭 생략."""
+    issues: list[str] = []
+    if not all(a <= b for a, b in zip(stamps, stamps[1:])):
+        issues.append("타임스탬프 역순")
+    if _stamp_seconds(stamps[0]) >= 60:
+        issues.append(f"시작 시각 60초 이상 (첫 줄 {format_timestamp(_stamp_seconds(stamps[0]))})")
+    if duration_sec is None or duration_sec < 60:
+        return issues
+    seconds = [_stamp_seconds(stamp) for stamp in stamps]
+    needed = duration_sec - COVERAGE_SLACK_SEC
+    if seconds[-1] < needed:
+        issues.append(
+            f"종료 커버리지 부족 (마지막={format_timestamp(seconds[-1])} / 필요≥{format_timestamp(needed)})"
+        )
+    gaps = [b - a for a, b in zip(seconds, seconds[1:])]
+    if gaps and max(gaps) > MAX_GAP_SEC:
+        issues.append(f"묵음 갭 초과 (최대 {max(gaps)}초 / 한도 {MAX_GAP_SEC}초)")
+    return issues
+
+
+def verify_transcript(txt: Path, video_stem: str, duration_sec: float | None) -> VerifyResult:
+    """완성본 txt의 무결성을 검사한다 — 설계 §7의 7항목(읽기/헤더/푸터/역순/시작/커버리지/갭 + part 잔존)."""
+    issues: list[str] = []
+    if txt.with_suffix(".txt.part").exists():
+        issues.append(".txt.part 잔존 — 완성 계약 위반")
+    try:
+        lines = txt.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        issues.append(f"txt 읽기 실패: {type(exc).__name__}")
+        return VerifyResult(False, issues)
+    if len(lines) < 2 or lines[0] != "# 대화 스크립트" or video_stem not in lines[1]:
+        issues.append("헤더 원본명 불일치")
+    stamps = [tuple(map(int, match.groups())) for line in lines if (match := SEG_RE.match(line))]
+    footer = _footer_count(lines)
+    if footer != len(stamps):
+        issues.append(f"푸터 세그먼트 수 불일치 (푸터={footer} / 실제={len(stamps)})")
+    if stamps:
+        issues.extend(_stamp_issues(stamps, duration_sec))
+    return VerifyResult(not issues, issues)

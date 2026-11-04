@@ -7,3 +7,11 @@ TYPE: 설계 검토 / 사전 질문 도출 (플래닝 전 조사)
 TARGET: docs/superpowers/specs/2026-11-05-gui-transcriber-design.md, Stream Recorder2/execution/transcribe_videos.py, Stream Recorder2/.tmp/verify_jetti_outputs.py
 DESCRIPTION: 설계 문서를 기존 검증 파이프라인·검증 스크립트와 대조 검토. 문서 §7 검증 임계값(커버리지 slack 300초, 묵음 갭 600초, UTF-8 strict, 세그먼트 수 일치)이 기존 스크립트와 일치함을 확인. 환경 사실 확인: (1) py 런처에 3.12는 `Astral/CPython3.12.10` 태그로만 등록되어 `py -3.12` 호출 불가 — 검증된 venv(.venv-transcribe)의 베이스는 uv 관리형 CPython 3.12 (`C:\Users\User\AppData\Roaming\uv\python\cpython-3.12-windows-x86_64-none`), (2) HF 캐시에 large-v3와 small이 모두 존재해 대상 머신에서 모델 다운로드 경로는 미동작, (3) Stream Transcriber 폴더는 docs/만 존재. 미해결 질문 3건(미완료 파일 재실행 동작, 검증 FAIL 재변환 경로, 절전 방지 필요 여부)을 중요도 순으로 보고.
 RESULT: 성공
+
+[2026-11-05 01:46:48]
+MODEL: GLM-5.3-Flash (z-ai/glm-5.3-flash)
+MCP: write, shell(venv pytest), edit, bash(sdd 스크립트)
+TYPE: 구현 태스크 1~2
+TARGET: .gitignore/requirements.txt/README(골격)/.venv, transcriber_core.py, tests/test_core_format.py·test_core_queue.py·conftest.py — 커밋 431cc20·e0cce13
+DESCRIPTION: Task 1(스캐폴드): git 초기화(Stream Recorder2 로컬 신원 재사용 — 전역 무변경), .gitignore, requirements 고정(faster-whisper==1.2.1, av==15.1.0), uv CPython 3.12로 .venv 생성 및 의존성 설치 검증(1.2.1/15.1.0/pytest 9.2.0/pyinstaller 6.22.3 — 검증 조합 일치). 계획 대비 venv 생성을 Task 7→Task 1로 앞당김(테스트 실행 필요 — 장부 Ruling). Task 2(TDD): RED(ModuleNotFoundError 확인)→GREEN 19/19. 유니코드 경로 핀 테스트에서 리터럴 오염 발견(한글 자리 가타카나 혼입 — 코드 무결, 작성 채널 문제)→\uXXXX 이스케이프 고정으로 수정 후 통과. 사용자 지시: 원격 푸시 금지(로컬 커밋만 — 장부 Ruling 기록).
+RESULT: 성공 (Task 2 완료 — 19 테스트 통과)
