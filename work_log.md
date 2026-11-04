@@ -39,3 +39,11 @@ TYPE: 구현 태스크 5
 TARGET: transcriber_core.py(probe_duration·prevent_sleep/allow_sleep), tests/conftest.py(tiny_mp4), tests/test_core_utils.py — 커밋 5f56a4c
 DESCRIPTION: Task 5(TDD): RED(ImportError)→GREEN 38/38. probe_duration은 PyAV로 메타데이터만 읽어 초 반환 — container.duration(av.time_base 기준) 우선, 스트림 duration×time_base 폴백, 모든 실패는 None 수렴(UI 베스트에포트 계약 — 문서화). conftest 세션 픽스처 tiny_mp4: av libx264로 64x64 10프레임(1초) 생성 — 외부 ffmpeg 불요 검증 완료. prevent_sleep/allow_sleep은 SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED) — 시스템 절전만 방지, 디스플레이 무관, 단위테스트 없음(빌드 후 수동 확인 계획).
 RESULT: 성공 (Task 5 완료 — 38 테스트 통과)
+
+[2026-11-05 02:20:00]
+MODEL: GLM-5.3-Flash (z-ai/glm-5.3-flash)
+MCP: write, edit, shell(venv pytest·프로그램 구동 E2E) / 스킬: executing-plans, TDD, systematic-debugging(경량)
+TYPE: 구현 태스크 6
+TARGET: gui_app.py(A안 GUI), .tmp/e2e_gui.py(일회성 E2E 러너) — 커밋 35b18d3
+DESCRIPTION: Task 6: tkinter GUI 구현 — 상단(파일/폴더 추가·선택 제거·모델 콤보), 중앙 Treeview(파일명/길이/상태/진행), 하단(전체 진행바·시작/취소·로그). 추가 시 기존 완성본 즉시 검증(완료(기존)/완료(기존·검증FAIL)+실패 stem 등록), 워커 스레드+큐 폴링(100ms), 실행 중 편집 잠금, 세그먼트 경계 취소(.part 보존), 종료 가드(askyesno→join). E2E 2건의 실제 결함 발견·수정: ①워커가 model_combo.get()으로 위젯 접근(RuntimeError: main thread is not in main loop) → 모델 id를 메인 스레드에서 읽어 스레드 인자로 전달하도록 수정 ②E2E 스크립트의 중복 재추가 기대값 오류(무시되므로 기존 행 상태 유지가 정상) → 재시작 시뮬레이션(목록 비움→재추가→완료(기존))으로 검증 변경. 최종 E2E 통과: 실전사(small 모델, 17초 샘플 "[00:00:00] 아이스크림 안녕!", 세그먼트 3, 검증 OK, 진행바 100%), 재시작 판정 완료(기존), 중복 무시. 17초 원본은 사용자가 정리해 absence → 11-03 스모크 사본(.tmp/smoke_target) 사용. 참고: output 폴더가 11-04 신규 녹화로 교체됨(구 녹화+txt는 사용자가 이동한 것으로 추정 — 본 프로젝트와 무관).
+RESULT: 성공 (Task 6 완료 — GUI 실전사 E2E 통과, 38 테스트 무회귀)
