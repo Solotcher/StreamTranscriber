@@ -55,3 +55,11 @@ TYPE: 구현 태스크 7
 TARGET: build.ps1, requirements-lock.txt(생성), dist/StreamTranscriber.exe(102.8MB, 미커밋) — 커밋 63e2741
 DESCRIPTION: Task 7: PyInstaller 단일 EXE 빌드 — --onefile --windowed --collect-all 5종(faster_whisper/ctranslate2/tokenizers/av/onnxruntime), uv CPython 3.12 명시, pip freeze lock 생성. 첫 빌드 성공(훅 충돌 없음). 검증: exe 존재·102.8MB, 프로세스 스모크(기동→30초 생존→강제 종료) 통과 — onefile 언팩+Tk 창 생성까지 정상. 빌드 스크립트는 ASCII 전용(작성 채널 리터럴 오염 회피 원칙 적용).
 RESULT: 성공 (Task 7 완료 — EXE 빌드·스모크 통과)
+
+[2026-11-05 03:05:00]
+MODEL: GLM-5.3-Flash (z-ai/glm-5.3-flash)
+MCP: write(README), edit, shell(pytest·filter-branch) / 스킬: executing-plans(전체 완주), verification-before-completion, finishing-a-development-branch
+TYPE: 구현 태스크 8 + 최종 전체 검토 + 수정 패스
+TARGET: README.md, tests/test_core_verify.py(+1), transcriber_core.py(판정 1건), .gitignore — 커밋 dc32e63·7ff8b4d (filter-branch로 341b1c6/cb5e718/bc7da36 재작성)
+DESCRIPTION: Task 8: README 완성(사용법/상태 표/재전사 정책/빌드법/실측 속도). 최종 검토: 독립 검증자 서브에이전트가 5패스 전수 검토 + pytest 38건 재실행 — Critical 0, Important 2, Minor 6, 보류 판정 9건. Important ①.tmp 산출물(2.27MB mp4 포함)이 35b18d3에서 커밋됨(계획의 .gitignore 누락 — 계획 결함) → .gitignore에 .tmp/ 추가 + filter-branch로 전체 이력에서 제거, refs/original 삭제·gc — 전 히스토리 .tmp 참조 0건 실측. Important ②세그먼트 0개(무음/오디오 유실) 전사가 검증 OK를 받는 거짓 양성 → TDD(RED→GREEN): duration≥60이고 스탬프 없으면 "세그먼트 없음" FAIL, 테스트 1건 추가 — 39/39 통과. Minor 6건은 원칙대로 수정 패스에 넣지 않고 사용자 결정 대상으로 이월(장부 참조). 보류 판정 9건 전부 룰링: 스펙 명시 비목표(드래그앤드롭/GPU/언어), 이중 실행 미수용(단일 사용자, 최악이 파일 낭비 국한), 아이콘 리소스(성공 판정 무영향), stem 부분문자열(원본과 동일 이식+발생 조건 부재), 로그 시각 역전(표기 한정), 절전 유틸 배치(계획 명시), 진행바 표시 지연(미학), 모델 메모리 유지(캐시 재사용 취지 부합).
+RESULT: 성공 (구현 완료 — 최종 검토 통과, 수정 2건 반영, 39 테스트 통과, 로컬 main 유지/푸시 없음)
