@@ -3,4 +3,5 @@ dist/
 .venv*/
 __pycache__/
 .superpowers/
+.tmp/
 *.spec
