@@ -1,0 +1,399 @@
+"""방송 스크립트 변환기 — MP4 → 한글 타임스탬프 대화 스크립트 TXT (tkinter GUI, A안 심플 큐형).
+
+모든 판정 로직은 transcriber_core가 담당하고, 이 모듈은 UI 갱신만 한다.
+워커 스레드에서 위젯에 직접 접근하지 않는다 — 전부 큐 이벤트 → 메인 스레드 폴링으로 반영한다.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+import tkinter as tk
+from dataclasses import dataclass
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from transcriber_core import (
+    MODEL_CHOICES,
+    PLAN_RETRANSCRIBE,
+    PLAN_SKIP,
+    PLAN_TRANSCRIBE,
+    TranscribeConfig,
+    allow_sleep,
+    collect_mp4s,
+    format_eta,
+    is_complete,
+    load_model,
+    model_id_for,
+    prevent_sleep,
+    probe_duration,
+    plan_for,
+    transcribe_video,
+    transcript_path_for,
+    verify_transcript,
+)
+
+POLL_MS = 100
+LOAD_TIMEOUT_SEC = 10
+
+STATUS_PENDING = "대기"
+STATUS_RUNNING = "변환 중…"
+STATUS_DONE_EXISTING = "완료(기존)"
+STATUS_DONE_EXISTING_FAIL = "완료(기존·검증FAIL)"
+STATUS_DONE_OK = "완료 + 검증 OK"
+STATUS_CANCELLED = "취소됨(.part 보존)"
+TERMINAL_PREFIXES = ("완료", "검증", "취소", "실패")
+
+
+@dataclass
+class FileRow:
+    """목록 1행 — 영상 경로, 길이(초), 현재 상태, 진행 셀 텍스트."""
+
+    video: Path
+    duration: float | None
+    status: str = STATUS_PENDING
+    progress_text: str = ""
+
+
+def format_duration_display(seconds: float | None) -> str:
+    """초를 '2시간 1분'/'3분 5초'/'17초'로 표시한다 (None은 '길이 알 수 없음')."""
+    if seconds is None:
+        return "길이 알 수 없음"
+    total = int(seconds)
+    if total < 60:
+        return f"{total}초"
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}시간 {minutes}분"
+    if secs:
+        return f"{minutes}분 {secs}초"
+    return f"{minutes}분"
+
+
+class TranscriberApp:
+    """A안 심플 큐형 — 상단 버튼+모델, 중앙 목록, 하단 전체 진행+시작/취소+로그."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.rows: list[FileRow] = []
+        self.failed_stems: set[str] = set()
+        self.ui_queue: queue.Queue = queue.Queue()
+        self.cancel_event = threading.Event()
+        self.worker: threading.Thread | None = None
+        self.model = None
+        self.active_model_id: str | None = None
+        root.title("방송 스크립트 변환기")
+        root.geometry("840x580")
+        root.minsize(720, 480)
+        self._build_widgets()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(POLL_MS, self._poll_ui_queue)
+
+    # ---------- 위젯 구성 ----------
+
+    def _build_widgets(self) -> None:
+        self._build_topbar()
+        self._build_tree()
+        self._build_bottom()
+
+    def _build_topbar(self) -> None:
+        bar = ttk.Frame(self.root, padding=6)
+        bar.pack(fill="x")
+        self.add_files_btn = ttk.Button(bar, text="📁 파일 추가", command=self._on_add_files)
+        self.add_files_btn.pack(side="left")
+        self.add_folder_btn = ttk.Button(bar, text="📂 폴더 추가", command=self._on_add_folder)
+        self.add_folder_btn.pack(side="left", padx=(6, 0))
+        self.remove_btn = ttk.Button(bar, text="선택 제거", command=self._on_remove_selected)
+        self.remove_btn.pack(side="left", padx=(6, 0))
+        ttk.Label(bar, text="모델:").pack(side="left", padx=(18, 4))
+        self.model_combo = ttk.Combobox(
+            bar, values=[display for display, _ in MODEL_CHOICES], state="readonly", width=18
+        )
+        self.model_combo.current(0)
+        self.model_combo.pack(side="left")
+
+    def _build_tree(self) -> None:
+        frame = ttk.Frame(self.root, padding=(6, 0))
+        frame.pack(fill="both", expand=True)
+        columns = ("name", "length", "status", "progress")
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings", height=9)
+        for key, text, width in (
+            ("name", "파일명", 330),
+            ("length", "길이", 100),
+            ("status", "상태", 200),
+            ("progress", "진행", 130),
+        ):
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor="w")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+    def _build_bottom(self) -> None:
+        frame = ttk.Frame(self.root, padding=6)
+        frame.pack(fill="x")
+        self.overall_bar = ttk.Progressbar(frame, maximum=100.0)
+        self.overall_bar.pack(fill="x")
+        control = ttk.Frame(frame)
+        control.pack(fill="x", pady=(6, 0))
+        self.start_btn = ttk.Button(control, text="▶ 변환 시작", command=self._on_start)
+        self.start_btn.pack(side="left")
+        self.log_text = tk.Text(control, height=7, state="disabled", wrap="none")
+        self.log_text.pack(side="left", fill="both", expand=True, padx=(10, 0))
+
+    # ---------- 파일 추가 ----------
+
+    def _on_add_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="MP4 파일 선택", filetypes=[("MP4", "*.mp4"), ("모든 파일", "*.*")]
+        )
+        if paths:
+            self._add_files([Path(p) for p in paths])
+
+    def _on_add_folder(self) -> None:
+        folder = filedialog.askdirectory(title="MP4 폴더 선택")
+        if not folder:
+            return
+        try:
+            videos = collect_mp4s(Path(folder))
+        except FileNotFoundError:
+            messagebox.showerror("오류", f"폴더가 없습니다: {folder}")
+            return
+        if not videos:
+            messagebox.showinfo("알림", "그 폴더에 mp4 파일이 없습니다.")
+            return
+        self._add_files(videos)
+
+    def _on_remove_selected(self) -> None:
+        selected = set(self.tree.selection())
+        if not selected:
+            return
+        self.rows = [row for i, row in enumerate(self.rows) if str(i) not in selected]
+        self.failed_stems &= {row.video.stem for row in self.rows}
+        self._refresh_tree()
+
+    def _add_files(self, videos: list[Path]) -> None:
+        """파일을 큐에 등록한다 — 중복 무시, 기존 완성본은 즉시 검증해 상태를 확정한다."""
+        added = 0
+        for video in videos:
+            if any(row.video == video for row in self.rows):
+                continue
+            duration = probe_duration(video)
+            status = STATUS_PENDING
+            if is_complete(video):
+                status = self._status_for_existing(video, duration)
+            self.rows.append(FileRow(video=video, duration=duration, status=status))
+            added += 1
+        if added:
+            self._refresh_tree()
+            self._log(f"{added}개 파일 추가")
+
+    def _status_for_existing(self, video: Path, duration: float | None) -> str:
+        """이미 완성본이 있는 파일의 상태 — 즉시 검증해 OK/FAIL을 가린다."""
+        result = verify_transcript(transcript_path_for(video), video.stem, duration)
+        if result.ok:
+            return STATUS_DONE_EXISTING
+        self.failed_stems.add(video.stem)
+        self._log(f"기존 완성본 검증 FAIL: {video.name} — {'; '.join(result.issues)}")
+        return STATUS_DONE_EXISTING_FAIL
+
+    # ---------- 목록 렌더링 ----------
+
+    def _refresh_tree(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for index, row in enumerate(self.rows):
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                values=(
+                    row.video.name,
+                    format_duration_display(row.duration),
+                    row.status,
+                    row.progress_text,
+                ),
+            )
+
+    def _set_row(self, index: int, column: str, text: str) -> None:
+        if column == "progress":
+            self.rows[index].progress_text = text
+        else:
+            self.rows[index].status = text
+        self.tree.set(str(index), column, text)
+
+    # ---------- 실행 ----------
+
+    def _selected_model_id(self) -> str:
+        return model_id_for(self.model_combo.get())
+
+    def _on_start(self) -> None:
+        if self.worker is not None:
+            return
+        if not self.rows:
+            messagebox.showinfo("알림", "먼저 MP4를 추가하세요.")
+            return
+        model_id = self._selected_model_id()  # 위젯 읽기는 메인 스레드에서만 — 워커엔 값으로 전달
+        self.cancel_event = threading.Event()
+        self._set_editing_enabled(False)
+        self.start_btn.configure(text="■ 취소", command=self._on_cancel)
+        self.worker = threading.Thread(target=self._run_batch, args=(model_id,), daemon=True)
+        self.worker.start()
+
+    def _on_cancel(self) -> None:
+        self.cancel_event.set()
+        self._log("취소 요청 — 현재 세그먼트 경계에서 중단합니다…")
+
+    def _set_editing_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for btn in (self.add_files_btn, self.add_folder_btn, self.remove_btn):
+            btn.configure(state=state)
+        self.model_combo.configure(state="readonly" if enabled else "disabled")
+
+    def _run_batch(self, model_id: str) -> None:
+        """워커 스레드 본체 — 위젯 접근 금지(모델 id는 시작 시 메인 스레드에서 전달받는다)."""
+        try:
+            config = TranscribeConfig(model_id=model_id)
+            if self.active_model_id != config.model_id:
+                self._emit(("log", f"모델 로드 중… ({config.model_id} — 캐시 없으면 다운로드)"))
+                self.model = load_model(config)
+                self.active_model_id = config.model_id
+            prevent_sleep()
+            for index, row in enumerate(self.rows):
+                if self.cancel_event.is_set():
+                    break
+                self._process_row(index, row, config)
+        except Exception as exc:
+            self._emit(("log", f"배치 오류: {type(exc).__name__}: {exc}"))
+        finally:
+            allow_sleep()
+            self._emit(("batch_done",))
+
+    def _process_row(self, index: int, row: FileRow, config: TranscribeConfig) -> None:
+        """큐 1건 처리 — 스킵/재변환 판정은 plan_for에 위임하고 결과 상태를 결정한다."""
+        action = plan_for(row.video, frozenset(self.failed_stems))
+        if action == PLAN_SKIP:
+            return
+        if action == PLAN_RETRANSCRIBE:
+            self._emit(("log", f"검증 FAIL 이력 — 덮어쓰기 재변환: {row.video.name}"))
+        self._emit(("status", index, STATUS_RUNNING))
+        started = time.monotonic()
+        try:
+            outcome = transcribe_video(
+                self.model,
+                row.video,
+                config,
+                on_progress=lambda cur, total, n, i=index, t0=started: self._emit(
+                    ("progress", i, cur, total, time.monotonic() - t0)
+                ),
+                cancel_event=self.cancel_event,
+            )
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            self._emit(("status", index, f"실패({reason})"))
+            self._emit(("log", f"변환 실패: {row.video.name} — {reason}"))
+            return
+        self._finish_row(index, row, outcome)
+
+    def _finish_row(self, index: int, row: FileRow, outcome: object) -> None:
+        """전사 결과를 검증해 상태를 확정한다 — OK면 실패 이력을 해제한다."""
+        if outcome.cancelled:
+            self._emit(("status", index, STATUS_CANCELLED))
+            self._emit(("log", f"취소됨: {row.video.name} — .part 보존, 다음 실행 시 처음부터 재전사"))
+            return
+        result = verify_transcript(
+            transcript_path_for(row.video), row.video.stem, outcome.duration_sec
+        )
+        if result.ok:
+            self.failed_stems.discard(row.video.stem)
+            self._emit(("status", index, STATUS_DONE_OK))
+            self._emit(
+                ("log", f"완료: {row.video.name} — 세그먼트 {outcome.segment_count}개, 검증 OK")
+            )
+        else:
+            self.failed_stems.add(row.video.stem)
+            summary = "; ".join(result.issues)
+            self._emit(("status", index, f"검증 FAIL — {summary}"))
+            self._emit(("log", f"검증 FAIL: {row.video.name} — {summary}"))
+
+    # ---------- 이벤트 폴링(메인 스레드) ----------
+
+    def _emit(self, event: tuple) -> None:
+        self.ui_queue.put(event)
+
+    def _poll_ui_queue(self) -> None:
+        try:
+            while True:
+                self._handle_event(self.ui_queue.get_nowait())
+        except queue.Empty:
+            pass
+        self.root.after(POLL_MS, self._poll_ui_queue)
+
+    def _handle_event(self, event: tuple) -> None:
+        kind = event[0]
+        if kind == "status":
+            _, index, text = event
+            self._set_row(index, "status", text)
+        elif kind == "progress":
+            _, index, cur, total, elapsed = event
+            self._set_progress(index, cur, total, elapsed)
+        elif kind == "log":
+            self._log(event[1])
+        elif kind == "batch_done":
+            self._finish_batch()
+
+    def _set_progress(self, index: int, cur: float, total: float, elapsed: float) -> None:
+        """파일별 진행 셀(% + 처리율 외삽 ETA)과 전체 진행 막대를 갱신한다."""
+        frac = (cur / total) if total > 0 and cur > 0 else 0.0
+        eta = (elapsed / cur * (total - cur)) if cur > 0 and total > cur else 0.0
+        text = f"{frac * 100:.0f}% · {format_eta(eta)}" if eta >= 1 else f"{frac * 100:.0f}%"
+        self.rows[index].progress_text = text
+        self.tree.set(str(index), "progress", text)
+        self.overall_bar["value"] = self._overall_percent(index, frac)
+
+    def _overall_percent(self, cur_index: int, cur_frac: float) -> float:
+        """전체 진행률 — 파일 수 가중(건당 1/N), 현재 파일은 진행 분수만큼 기여."""
+        if not self.rows:
+            return 0.0
+        finished = sum(
+            1
+            for i, row in enumerate(self.rows)
+            if i != cur_index and row.status.startswith(TERMINAL_PREFIXES)
+        )
+        return (finished + cur_frac) / len(self.rows) * 100.0
+
+    def _finish_batch(self) -> None:
+        self.worker = None
+        self._set_editing_enabled(True)
+        self.start_btn.configure(text="▶ 변환 시작", command=self._on_start)
+        done = sum(1 for r in self.rows if r.status == STATUS_DONE_OK)
+        fails = sum(1 for r in self.rows if r.status.startswith("검증 FAIL"))
+        self.overall_bar["value"] = 100.0 if fails == 0 and done else self.overall_bar["value"]
+        self._log(f"배치 종료 — 완료 {done} / 검증 FAIL {fails} / 전체 {len(self.rows)}")
+
+    def _log(self, message: str) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", message + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _on_close(self) -> None:
+        if self.worker is not None and self.worker.is_alive():
+            if not messagebox.askyesno("종료 확인", "변환 중입니다. 취소하고 종료할까요?"):
+                return
+            self.cancel_event.set()
+            self.worker.join(timeout=LOAD_TIMEOUT_SEC)
+        self.root.destroy()
+
+
+def main() -> None:
+    """GUI 진입점 — Tk 루트 생성 후 루프 진입."""
+    root = tk.Tk()
+    TranscriberApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

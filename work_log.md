@@ -31,3 +31,11 @@ TYPE: 구현 태스크 4
 TARGET: transcriber_core.py(엔진 래퍼 추가), tests/test_core_engine.py — 커밋 ffa5dea
 DESCRIPTION: Task 4(TDD): RED(ImportError)→GREEN 35/35. TranscribeConfig(고정값 기본: large-v3/ko/int8/beam5)/TranscribeOutcome/ProgressCB 정의. transcribe_video는 duck-typed 모델 수용 — 엔진 계약 kwargs(language/beam_size/vad_filter/condition_on_previous_text)를 테스트로 고정. _write_segments 분리(25줄 룰 준수): 빈 텍스트 스킵, 세그먼트 경계 취소(.part 보존, txt 미생성, footer 미기록), 정상 완료만 .part→.txt rename. on_progress(end, total, count). 구현 중 첫 버전을 count 미추track으로 잘못 썼으나 테스트 실행 전에 자체 발견·바로잡음(장부에 기록). load_model은 지연 임포트 + CPU 고정.
 RESULT: 성공 (Task 4 완료 — 35 테스트 통과)
+
+[2026-11-05 01:57:03]
+MODEL: GLM-5.3-Flash (z-ai/glm-5.3-flash)
+MCP: write, edit, shell(venv pytest) / 스킬: executing-plans, TDD
+TYPE: 구현 태스크 5
+TARGET: transcriber_core.py(probe_duration·prevent_sleep/allow_sleep), tests/conftest.py(tiny_mp4), tests/test_core_utils.py — 커밋 5f56a4c
+DESCRIPTION: Task 5(TDD): RED(ImportError)→GREEN 38/38. probe_duration은 PyAV로 메타데이터만 읽어 초 반환 — container.duration(av.time_base 기준) 우선, 스트림 duration×time_base 폴백, 모든 실패는 None 수렴(UI 베스트에포트 계약 — 문서화). conftest 세션 픽스처 tiny_mp4: av libx264로 64x64 10프레임(1초) 생성 — 외부 ffmpeg 불요 검증 완료. prevent_sleep/allow_sleep은 SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED) — 시스템 절전만 방지, 디스플레이 무관, 단위테스트 없음(빌드 후 수동 확인 계획).
+RESULT: 성공 (Task 5 완료 — 38 테스트 통과)
