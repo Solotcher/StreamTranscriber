@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import time
@@ -270,3 +271,38 @@ def load_model(config: TranscribeConfig):
         cpu_threads=config.cpu_threads or os.cpu_count() or 4,
         num_workers=1,
     )
+
+
+def probe_duration(video: Path) -> float | None:
+    """영상 길이(초)를 PyAV 메타데이터에서만 읽어 반환한다 — 실패 시 None (UI '길이 알 수 없음'용).
+
+    프로브는 UI 표시용 베스트에포트이므로 모든 실패를 None으로 수렴시키는 것이 이 함수의 계약이다.
+    """
+    try:
+        import av
+
+        with av.open(str(video)) as container:
+            if container.duration:
+                return container.duration / av.time_base
+            stream_seconds = [
+                float(stream.duration * stream.time_base)
+                for stream in container.streams
+                if stream.duration is not None and stream.time_base is not None
+            ]
+            return max(stream_seconds) if stream_seconds else None
+    except Exception:  # noqa: BLE001 — 비미디어/손상/부재 파일 전부 None이 계약
+        return None
+
+
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def prevent_sleep() -> None:
+    """변환 실행 중 시스템 절전만 임시 방지한다 (디스플레이는 정상 동작, 시스템 설정 무변경)."""
+    ctypes.windll.kernel32.SetThreadExecutionState(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
+
+
+def allow_sleep() -> None:
+    """prevent_sleep을 해제한다 — 반드시 finally에서 짝지어 호출한다."""
+    ctypes.windll.kernel32.SetThreadExecutionState(_ES_CONTINUOUS)

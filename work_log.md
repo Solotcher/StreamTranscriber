@@ -23,3 +23,11 @@ TYPE: 구현 태스크 3
 TARGET: transcriber_core.py(검증기 추가), tests/test_core_verify.py — 커밋 6dc0792
 DESCRIPTION: Task 3(TDD): RED(ImportError 확인)→GREEN 30/30. verify_transcript(txt, stem, duration) — part 잔존/UTF-8 strict/헤더 원본명/푸터 세그먼트 수/오름차순/시작 60초/종료 커버리지(duration−300초, duration≥60만)/묵음 갭(600초 한도, duration≥60만) 검사. 검증 헬퍼가 Task 2의 build_header/build_footer/format_segment를 재사용해 리터럴 오염 위험 제거. duration=None(손상 영상)은 커버리지·갭 생략. 11개 테스트 케이스 전부 계획 Expected와 일치 확인.
 RESULT: 성공 (Task 3 완료 — 30 테스트 통과)
+
+[2026-11-05 02:00:00]
+MODEL: GLM-5.3-Flash (z-ai/glm-5.3-flash)
+MCP: write, edit, shell(venv pytest) / 스킬: executing-plans, TDD
+TYPE: 구현 태스크 4
+TARGET: transcriber_core.py(엔진 래퍼 추가), tests/test_core_engine.py — 커밋 ffa5dea
+DESCRIPTION: Task 4(TDD): RED(ImportError)→GREEN 35/35. TranscribeConfig(고정값 기본: large-v3/ko/int8/beam5)/TranscribeOutcome/ProgressCB 정의. transcribe_video는 duck-typed 모델 수용 — 엔진 계약 kwargs(language/beam_size/vad_filter/condition_on_previous_text)를 테스트로 고정. _write_segments 분리(25줄 룰 준수): 빈 텍스트 스킵, 세그먼트 경계 취소(.part 보존, txt 미생성, footer 미기록), 정상 완료만 .part→.txt rename. on_progress(end, total, count). 구현 중 첫 버전을 count 미추track으로 잘못 썼으나 테스트 실행 전에 자체 발견·바로잡음(장부에 기록). load_model은 지연 임포트 + CPU 고정.
+RESULT: 성공 (Task 4 완료 — 35 테스트 통과)
