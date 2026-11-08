@@ -1,6 +1,9 @@
 """create_root·register_drop_target 계약과 드롭 라우팅 — 실제 Tk 창 없이 fake로 핀다."""
 
+import sys
 import types
+
+import tkinter as tk
 
 import gui_app
 from tkinterdnd2 import DND_FILES
@@ -91,9 +94,25 @@ def test_register_fails_when_dnd_bind_missing(monkeypatch):
 
 def test_dnd_unavailable_message_distinguishes_failure():
     root = FakeTk()
-    assert "실패" in gui_app._dnd_unavailable_message(root)
+    message = gui_app._dnd_unavailable_message(root)
+    assert "실패" in message
+    assert "버튼" in message  # 실패해도 버튼 경로는 살아 있다 — 안내해야 한다
     root._dnd_enabled = False
     assert "버튼" in gui_app._dnd_unavailable_message(root)
+
+
+def test_register_fails_when_tkdnd_call_raises(monkeypatch):
+    """tkdnd Tcl 명령이 깨져 있어도 앱은 죽지 않고 드래그만 비활성화된다."""
+    logs = []
+    monkeypatch.setattr(gui_app, "append_app_log", lambda message: logs.append(message))
+
+    class BrokenTk(FakeTk):
+        def drop_target_register(self, *what):
+            raise tk.TclError("tkdnd broken")
+
+    root = BrokenTk()
+    assert gui_app.register_drop_target(root, lambda data: None) is False
+    assert any("드래그 등록 실패" in message for message in logs)
 
 
 def test_on_drop_routes_braced_paths(tmp_path):
@@ -198,3 +217,21 @@ def test_callback_exception_is_written_to_app_log(monkeypatch):
         root.report_callback_exception(type(exc), exc, exc.__traceback__)
     assert logs and "Tkinter 콜백 예외" in logs[0]
     assert "boom" in logs[0]
+
+
+def test_callback_exception_logging_keeps_tkinter_last_exception(monkeypatch):
+    """표준 tkinter 의 sys.last_* 편의 기능과 콘솔 출력을 유지한다."""
+    logs = []
+    monkeypatch.setattr(gui_app, "append_app_log", lambda message: logs.append(message))
+    root = FakeTk()
+    gui_app.install_callback_exception_logging(root)
+    try:
+        raise ValueError("boom")
+    except ValueError as exc:
+        root.report_callback_exception(type(exc), exc, exc.__traceback__)
+        assert sys.last_exc is exc
+        assert sys.last_type is ValueError
+    finally:
+        for attr in ("last_exc", "last_type", "last_value", "last_traceback"):
+            if hasattr(sys, attr):
+                delattr(sys, attr)

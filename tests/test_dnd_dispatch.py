@@ -7,12 +7,16 @@ tkdnd_generic.tcl:402-420 의 실제 경로(bind 스크립트 조회 → % 치�
 
 import pytest
 
+import gui_app
+
 
 def _make_root():
     try:
         from tkinterdnd2 import TkinterDnD
 
-        return TkinterDnD.Tk()
+        root = TkinterDnD.Tk()
+        root._dnd_enabled = True
+        return root
     except Exception as exc:  # noqa: BLE001 — 헤드리스 환경은 skip
         pytest.skip(f"Tk 루트 생성 불가: {exc}")
 
@@ -58,5 +62,32 @@ def test_plain_bind_does_not_receive_drop_data():
         root.bind("<<Drop>>", lambda event: received.append(event.data))
         _dispatch(root, r"{C:\temp\clip.mp4}")
         assert received == []
+    finally:
+        root.destroy()
+
+
+def test_production_registration_delivers_multi_file_drop():
+    """프로덕션 register_drop_target 경로로 다중 파일·이모지 경로가 그대로 전달된다."""
+    root = _make_root()
+    try:
+        received = []
+        assert gui_app.register_drop_target(root, received.append) is True
+        paths = r"{C:\Videos\공백 포함 🎬 clip.mp4} {C:\Videos\b.mp4}"
+        _dispatch(root, paths)
+        assert len(received) == 1
+        assert root.tk.splitlist(received[0]) == (
+            r"C:\Videos\공백 포함 🎬 clip.mp4",
+            r"C:\Videos\b.mp4",
+        )
+    finally:
+        root.destroy()
+
+
+def test_app_installs_callback_exception_logging():
+    """어떤 루트로 앱을 만들어도 콜백 예외 기록기가 설치된다."""
+    root = _make_root()
+    try:
+        gui_app.TranscriberApp(root)
+        assert getattr(root.report_callback_exception, "__name__", "") == "_report_callback_exception"
     finally:
         root.destroy()

@@ -53,8 +53,16 @@ def install_callback_exception_logging(root) -> None:
     """Tkinter 콜백 예외를 app.log에 기록 — windowed exe는 stderr가 없어 조용히 사라진다."""
 
     def _report_callback_exception(exc, val, tb) -> None:
+        import sys
         import traceback
 
+        sys.last_exc = val
+        sys.last_type = exc
+        sys.last_value = val
+        sys.last_traceback = tb
+        if sys.stderr is not None:  # 콘솔 실행 시 표준 tkinter 동작 유지
+            print("Exception in Tkinter callback", file=sys.stderr)
+            traceback.print_exception(exc, val, tb)
         detail = "".join(traceback.format_exception(exc, val, tb)).strip()
         append_app_log(f"Tkinter 콜백 예외: {type(val).__name__}: {val}\n{detail}")
 
@@ -104,13 +112,17 @@ def register_drop_target(root, handler) -> bool:
         append_app_log("드래그 등록 실패 — tkinterdnd2 dnd_bind 없음 (표준 bind는 tkdnd와 호환되지 않음)")
         return False
 
-    root.drop_target_register(DND_FILES)
+    try:
+        root.drop_target_register(DND_FILES)
 
-    def _on_drop_event(event) -> str:
-        handler(event.data)
-        return "copy"  # tkdnd는 drop action 반환을 요구한다
+        def _on_drop_event(event) -> str:
+            handler(event.data)
+            return "copy"  # tkdnd는 drop action 반환을 요구한다
 
-    dnd_bind("<<Drop>>", _on_drop_event)
+        dnd_bind("<<Drop>>", _on_drop_event)
+    except Exception as exc:  # noqa: BLE001 — tkdnd Tcl 명령이 깨져도 앱은 죽지 않는다
+        append_app_log(f"드래그 등록 실패 — tkdnd 초기화 오류: {type(exc).__name__}: {exc}")
+        return False
 
     if not _dnd_bind_is_tkdnd_aware(root):
         root.drop_target_unregister()
@@ -122,7 +134,7 @@ def register_drop_target(root, handler) -> bool:
 def _dnd_unavailable_message(root) -> str:
     """드롭 등록 실패 사유를 사용자 문구로 반환 — GUI 로그 표시용."""
     if getattr(root, "_dnd_enabled", False):
-        return "드래그 추가 등록에 실패했습니다 — 로그(app.log)를 확인하세요"
+        return "드래그 추가 등록에 실패했습니다 — 📁 파일 추가 버튼을 사용하세요 ((app.log) 참고)"
     return "드래그 추가를 사용할 수 없습니다 — 📁 파일 추가 버튼을 사용하세요"
 
 STATUS_PENDING = "대기"
@@ -165,6 +177,7 @@ class TranscriberApp:
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
+        install_callback_exception_logging(root)  # 어떤 루트로 만들어도 콜백 예외를 기록한다
         self.rows: list[FileRow] = []
         self.failed_stems: set[str] = set()
         self.ui_queue: queue.Queue = queue.Queue()
