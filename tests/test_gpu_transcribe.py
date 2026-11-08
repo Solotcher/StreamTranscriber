@@ -85,6 +85,69 @@ def test_engine_error_propagates(tmp_path, monkeypatch):
         transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
 
 
+def test_download_failure_becomes_vulkan_error_for_auto_fallback(tmp_path, monkeypatch):
+    """리뷰 파인딩 1 — ModelDownloadError도 VulkanTranscribeError로 분류돼야 자동 폴백이 작동한다."""
+    import whisper_cpp_engine as eng
+
+    patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕")])
+
+    def fake_download_fail(url, dest, expected_size, on_progress=None, cancel_event=None, fetcher=None):
+        raise eng.ModelDownloadError("다운로드 크기 불일치")
+
+    monkeypatch.setattr(eng, "download_model", fake_download_fail)
+    with pytest.raises(eng.VulkanTranscribeError, match="다운로드 크기 불일치"):
+        transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
+
+
+def test_corrupt_json_becomes_vulkan_error(tmp_path, monkeypatch):
+    """리뷰 파인딩 1 — CLI JSON 손상도 VulkanTranscribeError로 분류된다."""
+    import whisper_cpp_engine as eng
+
+    def fake_run_corrupt(cli, args, **kwargs):
+        prefix = args[args.index("-of") + 1]
+        with open(prefix + ".json", "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        return prefix + ".json"
+
+    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w: 10.0)
+    monkeypatch.setattr(eng, "download_model", lambda *a, **k: None)
+    monkeypatch.setattr(eng, "run_whisper_cli", fake_run_corrupt)
+    with pytest.raises(eng.VulkanTranscribeError):
+        transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
+
+
+def test_popen_oserror_becomes_vulkan_error(tmp_path):
+    """리뷰 파인딩 1 — exe 손상 등 기동 OSError도 VulkanTranscribeError로 분류된다."""
+    import whisper_cpp_engine as eng
+
+    def broken_factory(*args, **kwargs):
+        raise OSError("손상된 실행 파일")
+
+    with pytest.raises(eng.VulkanTranscribeError, match="기동 실패"):
+        eng.run_whisper_cli("cli", ["-of", "x"], popen_factory=broken_factory, stall_timeout_sec=5)
+
+
+def test_cancel_during_download_reports_cancelled(tmp_path, monkeypatch):
+    """리뷰 파인딩 2 — 다운로드 중 취소는 '실패'가 아니라 취소 계약(.part 보존)으로 처리된다."""
+    import threading
+
+    import whisper_cpp_engine as eng
+
+    patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕")])
+    cancel = threading.Event()
+    cancel.set()
+
+    def fake_download_cancel(url, dest, expected_size, on_progress=None, cancel_event=None, fetcher=None):
+        raise eng.ModelDownloadError("다운로드 실패: KeyboardInterrupt: 다운로드 취소 요청")
+
+    monkeypatch.setattr(eng, "download_model", fake_download_cancel)
+    video = make_video(tmp_path)
+    outcome = transcribe_video_gpu(video, "large-v3", "ko", "cli", cancel_event=cancel)
+    assert outcome.cancelled
+    assert partial_path_for(video).exists()
+    assert not transcript_path_for(video).exists()
+
+
 def test_temp_wav_is_cleaned_up(tmp_path, monkeypatch):
     patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕")])
     import whisper_cpp_engine as eng

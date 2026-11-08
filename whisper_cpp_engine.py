@@ -241,9 +241,13 @@ def run_whisper_cli(
     json_path = _json_path_from_args(args)
     cmd = [str(cli), *args]
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    proc = popen_factory(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags,
-    )
+    try:
+        proc = popen_factory(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags,
+        )
+    except OSError as exc:
+        # exe 손상·잠금 등 기동 실패 — 자동 폴백 정책이 소비할 수 있도록 분류한다
+        raise VulkanTranscribeError(f"whisper-cli 기동 실패: {exc}") from exc
     lines_queue: queue.Queue = queue.Queue()
     stderr_lines: list[str] = []
     _EOF = object()
@@ -402,6 +406,13 @@ def transcribe_video_gpu(
     except VulkanCancelledError:
         return _write_cancelled_part(partial, video, model_id, language,
                                      0.0, started)
+    except (ModelDownloadError, json.JSONDecodeError) as exc:
+        # 다운로드 실패·JSON 손상도 GPU 경로 실패로 분류해야 자동 폴백이 작동한다(스펙 §4 반목표).
+        # 단, 취소로 인한 다운로드 중단은 실패가 아니라 취소 계약으로 처리한다.
+        if cancel_event is not None and cancel_event.is_set():
+            return _write_cancelled_part(partial, video, model_id, language,
+                                         0.0, started)
+        raise VulkanTranscribeError(f"GPU 경로 실패: {type(exc).__name__}: {exc}") from exc
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
