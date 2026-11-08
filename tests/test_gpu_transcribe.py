@@ -4,7 +4,12 @@ import json
 
 import pytest
 
-from transcriber_core import TranscribeOutcome, partial_path_for, transcript_path_for
+from transcriber_core import (
+    TranscribeOutcome,
+    partial_path_for,
+    transcript_path_for,
+    verify_transcript,
+)
 from whisper_cpp_engine import transcribe_video_gpu
 
 
@@ -146,6 +151,58 @@ def test_cancel_during_download_reports_cancelled(tmp_path, monkeypatch):
     assert outcome.cancelled
     assert partial_path_for(video).exists()
     assert not transcript_path_for(video).exists()
+
+
+def test_invalid_utf8_json_completes_with_replacement(tmp_path, monkeypatch):
+    """whisper-cli가 CJK 코드포인트를 세그먼트 경계에서 쪼개면 JSON에 무효 UTF-8 바이트가 남는다
+    (whisper.cpp #1798류 — v1.9.5 수정은 full-JSON tokens 배열에만 적용).
+
+    엔진 출력은 신뢰할 수 없는 바이트다: strict 읽기의 UnicodeDecodeError로 작업 전체가
+    실패하는 대신, replace 디코딩으로 TXT를 완성해야 한다(손실은 해당 세그먼트 글자 일부뿐).
+    """
+    import whisper_cpp_engine as eng
+
+    def fake_run_invalid_utf8(cli, args, **kwargs):
+        prefix = args[args.index("-of") + 1]
+        # \xec\x95\x88\xeb\x85\x95 = "안녕" / \xff\xec: 유효 UTF-8이 아닌 바이트 (실패 형태 재현)
+        payload = (
+            b'{"transcription": ['
+            b'{"offsets": {"from": 0, "to": 1000}, "text": "\xec\x95\x88\xeb\x85\x95"},'
+            b'{"offsets": {"from": 1000, "to": 2000}, "text": " \xff\xec\xb4\xa9"}'
+            b"]}"
+        )
+        with open(prefix + ".json", "wb") as fh:
+            fh.write(payload)
+        return prefix + ".json"
+
+    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w: 10.0)
+    monkeypatch.setattr(eng, "download_model", lambda *a, **k: None)
+    monkeypatch.setattr(eng, "run_whisper_cli", fake_run_invalid_utf8)
+    video = make_video(tmp_path)
+    outcome = transcribe_video_gpu(video, "large-v3", "ko", "cli")
+    assert not outcome.cancelled
+    assert outcome.segment_count == 2
+    txt = transcript_path_for(video)
+    lines = txt.read_text(encoding="utf-8").splitlines()
+    assert "[00:00:00] 안녕" in lines
+    # 무효 바이트는 치환 문자로 남지만 파일은 유효 UTF-8로 완성된다
+    assert any("\ufffd" in line for line in lines)
+    verify = verify_transcript(txt, video.stem, outcome.duration_sec)
+    assert verify.ok
+
+
+def test_app_log_appends_messages(tmp_path, monkeypatch):
+    """GUI 로그가 파일로 남지 않아 오류 원문을 확인할 수 없었다 — 앱 로그 파일 계약."""
+    import whisper_cpp_engine as eng
+
+    monkeypatch.setattr(eng, "models_cache_dir", lambda: tmp_path)
+    eng.append_app_log("첫째 줄")
+    eng.append_app_log("둘째 줄 — UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff")
+    log_file = tmp_path / "app.log"
+    content = log_file.read_text(encoding="utf-8")
+    assert "첫째 줄" in content
+    assert "UnicodeDecodeError" in content
+    assert content.count("\n") >= 2
 
 
 def test_temp_wav_is_cleaned_up(tmp_path, monkeypatch):

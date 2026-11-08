@@ -36,6 +36,7 @@ from transcriber_core import (
 from whisper_cpp_engine import (
     DEVICE_CHOICES,
     VulkanTranscribeError,
+    append_app_log,
     device_id_for,
     find_whisper_cli,
     resolve_device,
@@ -464,6 +465,7 @@ class TranscriberApp:
         self._log(f"배치 종료 — 완료 {done} / 검증 FAIL {fails} / 전체 {len(self.rows)}")
 
     def _log(self, message: str) -> None:
+        append_app_log(message)
         self.log_text.configure(state="normal")
         self.log_text.insert("end", message + "\n")
         self.log_text.see("end")

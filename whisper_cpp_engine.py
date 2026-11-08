@@ -387,7 +387,7 @@ def transcribe_video_gpu(
             on_progress=_on_cli_progress,
             cancel_event=cancel_event,
         ))
-        segments = parse_transcription_json(json_path.read_text(encoding="utf-8"))
+        segments = parse_transcription_json(_read_engine_json(json_path, log))
 
         if cancel_event is not None and cancel_event.is_set():
             return _write_cancelled_part(partial, video, model_id, language,
@@ -483,6 +483,34 @@ def parse_transcription_json(json_text: str) -> list[tuple[float, str]]:
         start_sec = entry["offsets"]["from"] / 1000
         segments.append((start_sec, text))
     return segments
+
+
+def _read_engine_json(json_path: Path, log: Callable[[str], None] | None = None) -> str:
+    """whisper-cli의 JSON 출력을 읽는다 — 엔진 출력은 신뢰할 수 없는 바이트로 취급한다.
+
+    CJK 코드포인트가 세그먼트 경계에서 쪼개지면 JSON에 무효 UTF-8 바이트가 남는다
+    (whisper.cpp #1798류 — v1.9.5 수정은 full-JSON tokens 배열에만 적용). strict 디코딩이
+    실패하면 replace로 완주한다 — 작업 전체 실패 대신 해당 세그먼트 글자 일부만 치환된다.
+    """
+    raw = json_path.read_bytes()
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if log is not None:
+            log(f"JSON에 무효 UTF-8 바이트({exc.start}위치) — 치환 문자로 복구해 계속합니다")
+        return raw.decode("utf-8", errors="replace")
+
+
+def append_app_log(message: str) -> None:
+    """GUI 로그를 파일로도 남긴다 — 세션 종료 후에도 오류 원문을 추적할 수 있게 한다."""
+    try:
+        log_path = models_cache_dir() / "app.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with log_path.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"[{stamp}] {message}\n")
+    except OSError:
+        pass  # 로그 기록 실패가 본 기능을 막지 않는다
 
 
 def build_header_gpu(video_name: str, model_id: str, language: str) -> str:
