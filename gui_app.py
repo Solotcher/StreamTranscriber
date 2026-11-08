@@ -39,6 +39,7 @@ from whisper_cpp_engine import (
     append_app_log,
     device_id_for,
     find_whisper_cli,
+    install_crash_logging,
     resolve_device,
     transcribe_video_gpu,
 )
@@ -481,7 +482,9 @@ class TranscriberApp:
 
 
 def main() -> None:
-    """GUI 진입점 — Tk 루트 생성 후 루프 진입."""
+    """GUI 진입점 — 크래시 로깅 설치 후 Tk 루프 진입."""
+    install_crash_logging()
+    append_app_log("앱 시작")
     root = tk.Tk()
     TranscriberApp(root)
     root.mainloop()

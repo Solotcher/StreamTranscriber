@@ -205,6 +205,58 @@ def test_app_log_appends_messages(tmp_path, monkeypatch):
     assert content.count("\n") >= 2
 
 
+def test_crash_hook_writes_uncaught_exception(tmp_path, monkeypatch):
+    """미처리 예외(워커 밖 크래시)도 app.log에 남아야 한다 — 실패/에러 로깅 기능의 마지막 구멍."""
+    import whisper_cpp_engine as eng
+
+    monkeypatch.setattr(eng, "models_cache_dir", lambda: tmp_path)
+    try:
+        raise ValueError("크래시 원문")
+    except ValueError as exc:
+        eng._crash_hook(type(exc), exc, exc.__traceback__)
+    content = (tmp_path / "app.log").read_text(encoding="utf-8")
+    assert "ValueError" in content
+    assert "크래시 원문" in content
+
+
+def test_install_wires_system_and_threading_hooks(monkeypatch):
+    """install_crash_logging이 시스템·스레드 훅을 모두 설치하고 원복 가능해야 한다."""
+    import sys
+    import tempfile
+    import threading
+    from pathlib import Path
+
+    import whisper_cpp_engine as eng
+
+    monkeypatch.setattr(eng, "models_cache_dir", lambda: Path(tempfile.mkdtemp(prefix="st-crash-")))
+    saved_sys, saved_thread = sys.excepthook, threading.excepthook
+    try:
+        eng.install_crash_logging()
+        assert sys.excepthook is eng._crash_hook
+        assert threading.excepthook is not saved_thread
+    finally:
+        sys.excepthook, threading.excepthook = saved_sys, saved_thread
+
+
+def test_threading_crash_hook_unpacks_args(tmp_path, monkeypatch):
+    """threading.excepthook은 args 네임스페이스를 받는다 — 풀어서 동일하게 기록한다."""
+    import threading
+    import types
+
+    import whisper_cpp_engine as eng
+
+    monkeypatch.setattr(eng, "models_cache_dir", lambda: tmp_path)
+    try:
+        raise RuntimeError("스레드 크래시")
+    except RuntimeError as exc:
+        args = types.SimpleNamespace(
+            exc_type=type(exc), exc_value=exc, exc_traceback=exc.__traceback__, thread=threading.current_thread()
+        )
+        eng._threading_crash_hook(args)
+    content = (tmp_path / "app.log").read_text(encoding="utf-8")
+    assert "스레드 크래시" in content
+
+
 def test_temp_wav_is_cleaned_up(tmp_path, monkeypatch):
     patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕")])
     import whisper_cpp_engine as eng

@@ -513,6 +513,25 @@ def append_app_log(message: str) -> None:
         pass  # 로그 기록 실패가 본 기능을 막지 않는다
 
 
+def _crash_hook(exc_type, exc_value, exc_tb) -> None:
+    """미처리 예외를 app.log에 기록한다 — 워커 로그를 거치지 않는 크래시의 마지막 포획점."""
+    import traceback
+
+    text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    append_app_log(f"미처리 예외:\n{text.rstrip()}")
+
+
+def _threading_crash_hook(args) -> None:
+    """threading.excepthook(args 네임스페이스)을 _crash_hook 시그니처로 풀어준다."""
+    _crash_hook(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+def install_crash_logging() -> None:
+    """시스템·스레드 미처리 예외 훅을 설치한다 — 앱 시작 시 1회 호출."""
+    sys.excepthook = _crash_hook
+    threading.excepthook = _threading_crash_hook
+
+
 def build_header_gpu(video_name: str, model_id: str, language: str) -> str:
     """GPU 경로 스크립트 머리 — 검증기는 1~2행만 검사하므로 3행 엔진 표기 변형은 안전하다."""
     return "\n".join(
