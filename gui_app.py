@@ -496,9 +496,13 @@ class TranscriberApp:
     def _on_drop(self, drop_data: str) -> None:
         """드롭 이벤트 처리 — 파싱은 tk.splitlist, 분류는 plan_drop, 추가는 기존 _add_files 계약.
 
+        배치 실행 중에는 버튼과 동일하게 추가를 거부한다(_set_editing_enabled 계약 동일).
         추가 알림은 _add_files 로그에 일임하고, 제외가 있을 때만 별도 로그를 남긴다.
         처리 중 예외는 로그로 남기고 앱 생존을 최우선한다(스펙 §설계 실패 처리).
         """
+        if self.worker is not None:
+            self._log("변환 중에는 드래그 추가가 불가합니다 — 현재 배치 종료 후 다시 시도하세요")
+            return
         try:
             raw_paths = self.root.tk.splitlist(drop_data)
             plan = plan_drop([Path(p) for p in raw_paths])

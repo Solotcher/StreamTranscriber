@@ -49,6 +49,7 @@ def test_on_drop_routes_braced_paths(tmp_path):
 
     class FakeApp:
         root = FakeTk()
+        worker = None
         _add_files = staticmethod(lambda videos: added.extend(videos))
         _log = staticmethod(lambda msg: logs.append(msg))
 
@@ -71,6 +72,7 @@ def test_on_drop_reports_excluded_count(tmp_path):
 
     class FakeApp:
         root = FakeTk()
+        worker = None
         _add_files = staticmethod(lambda videos: added.extend(videos))
         _log = staticmethod(lambda msg: logs.append(msg))
 
@@ -86,6 +88,7 @@ def test_on_drop_survives_parse_error(tmp_path):
 
     class FakeApp:
         root = FakeTk()
+        worker = None
         _add_files = staticmethod(lambda videos: added.extend(videos))
         _log = staticmethod(lambda msg: logs.append(msg))
 
@@ -96,3 +99,27 @@ def test_on_drop_survives_parse_error(tmp_path):
     gui_app.TranscriberApp._on_drop(FakeApp(), "garbage")
     assert added == []
     assert any("드롭 처리 오류" in msg for msg in logs)
+
+
+def test_on_drop_ignored_while_batch_running(tmp_path):
+    """리뷰 파인딩 1 — 변환 실행 중 드롭은 버튼 비활성 계약과 동일하게 거부된다."""
+    mp4 = tmp_path / "clip.mp4"
+    mp4.write_bytes(b"x")
+
+    added: list = []
+    logs: list = []
+    split_inputs: list = []
+
+    class FakeApp:
+        root = FakeTk()
+        worker = object()  # 배치 실행 중 시뮬레이션
+        _add_files = staticmethod(lambda videos: added.extend(videos))
+        _log = staticmethod(lambda msg: logs.append(msg))
+
+    FakeApp.root.tk = types.SimpleNamespace(
+        splitlist=lambda data: (split_inputs.append(data), (str(mp4),))[1]
+    )
+    gui_app.TranscriberApp._on_drop(FakeApp(), str(mp4))
+    assert added == []
+    assert split_inputs == []  # 파싱 자체도 수행하지 않는다
+    assert logs == ["변환 중에는 드래그 추가가 불가합니다 — 현재 배치 종료 후 다시 시도하세요"]
