@@ -10,6 +10,7 @@ import json
 import sys
 import threading
 import urllib.request
+import wave
 from collections.abc import Callable
 from pathlib import Path
 
@@ -131,6 +132,44 @@ def find_whisper_cli() -> Path | None:
         if candidate is not None and candidate.is_file():
             return candidate
     return None
+
+
+_WAV_TARGET_RATE = 16000
+
+
+def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
+    """미디어 전 구간의 오디오를 16kHz 모노 s16 WAV로 추출한다 — 반환값은 오디오 길이(초).
+
+    whisper-cli는 공식 빌드 기준 flac/mp3/ogg/wav만 디코딩하므로(스파이크 실증) PyAV가
+    디코딩을 담당한다. 원본 경로(한글·이모지)는 PyAV만 접촉한다 — Review Focus 1.
+    실패 시 예외를 그대로 전파한다(호출부에서 GPU 실패로 분류).
+    """
+    import av
+
+    container = av.open(str(video))
+    try:
+        audio_stream = container.streams.audio[0]
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=_WAV_TARGET_RATE)
+        chunks: list[bytes] = []
+        total_samples = 0
+        for packet in container.demux(audio_stream):
+            for frame in packet.decode():
+                for resampled in resampler.resample(frame):
+                    arr = resampled.to_ndarray()  # s16 mono → shape (1, N)
+                    data = arr.reshape(-1).tobytes()
+                    chunks.append(data)
+                    total_samples += len(data) // 2
+    finally:
+        container.close()
+
+    duration_sec = total_samples / _WAV_TARGET_RATE
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(_WAV_TARGET_RATE)
+        for data in chunks:
+            wf.writeframes(data)
+    return duration_sec
 
 
 def parse_transcription_json(json_text: str) -> list[tuple[float, str]]:
