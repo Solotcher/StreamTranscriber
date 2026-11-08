@@ -10,8 +10,17 @@ MP4 방송 녹화를 faster-whisper(large-v3)로 한글 타임스탬프 대화 �
 1. `dist\StreamTranscriber.exe` 더블클릭 (Python 설치 불요)
 2. **📁 파일 추가** 또는 **📂 폴더 추가**로 MP4를 목록에 등록 (폴더는 그 안의 mp4 전부)
 3. 모델 선택 — 기본 `large-v3 (고품질)`, 빠른 초안은 `small (빠름)`
-4. **▶ 변환 시작** — 파일마다 진행률·남은 시간이 표시되고, 끝난 파일부터 같은 폴더에 `{영상이름}.txt`로 저장
-5. 완료된 파일은 자동으로 무결성 검증돼 상태에 **검증 OK / FAIL**이 표시됨
+4. 장치 선택 — 기본 `자동(기본)`: GPU 있으면 Vulkan으로, 없으면 CPU로 변환. `GPU(Vulkan)`은 강제, `CPU`는 CPU 고정
+5. **▶ 변환 시작** — 파일마다 진행률·남은 시간이 표시되고, 끝난 파일부터 같은 폴더에 `{영상이름}.txt`로 저장
+6. 완료된 파일은 자동으로 무결성 검증돼 상태에 **검증 OK / FAIL**이 표시됨
+
+## GPU 가속 (whisper.cpp Vulkan)
+
+- AMD·NVIDIA·Intel 그래픽카드를 Vulkan으로 사용 (AMD RX 7600 실측: 6시간 방송 약 2시간 30분 → **약 45분**)
+- GPU 경로 첫 실행 시 large-v3 GGUF 모델(약 1.08GB)과 VAD 모델을 `~\.cache\stream-transcriber\`에 자동 다운로드 — 이후 캐시 재사용
+- `자동(기본)`은 GPU 실행이 실패하면 해당 파일부터 CPU로 조용히 계속합니다 (로그에 기록)
+- `GPU(Vulkan)`을 강제 선택하면 GPU 오류 시 해당 파일만 실패 처리됩니다 — CPU로 돌리려면 장치를 바꾸세요
+- 취소는 GPU 경로에서 즉시 강제 종료됩니다 (CPU 경로와 달리 세그먼트 경계 대기 없음, .txt는 생성되지 않음)
 
 중간에 그만두려면 **■ 취소** (현재 파일의 세그먼트 경계에서 안전 중단). 창을 닫으면 확인 창이 뜹니다.
 
@@ -42,6 +51,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 ```
 
 - venv(`.venv`)를 만들고 `requirements.txt`를 설치한 뒤 PyInstaller로 `dist\StreamTranscriber.exe`를 만듭니다.
+- **사전 준비 (GPU 바이너리)**: `native\whisper-vulkan-x64\`에 whisper.cpp v1.9.5 Vulkan 빌드 산출물
+  (whisper-cli.exe, whisper.dll, ggml.dll, ggml-base.dll, ggml-cpu.dll, ggml-vulkan.dll)이 있어야 합니다.
+  빌드 방법: `docs/superpowers/plans/2026-11-08-gpu-vulkan.md` Task 1 참조.
 - 고정 의존성: `faster-whisper==1.2.1`, `av==15.1.0` (PyAV 16+는 faster-whisper 1.2.1과 비호환 — 올리지 말 것)
 - 재현성: 빌드 시 `requirements-lock.txt`가 갱신됩니다.
 

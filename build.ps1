@@ -15,12 +15,28 @@ if (-not (Test-Path $VenvPython)) {
 & $VenvPython -m pip freeze | Out-File -Encoding utf8 (Join-Path $Root "requirements-lock.txt")
 
 $PyInstaller = Join-Path $Root ".venv\Scripts\pyinstaller.exe"
+
+# GPU (whisper.cpp Vulkan) binaries - staged by plan Task 1, bundled as whisper-vulkan/
+$Native = Join-Path $Root "native\whisper-vulkan-x64"
+if (-not (Test-Path (Join-Path $Native "whisper-cli.exe"))) {
+    throw "GPU binaries missing under native\whisper-vulkan-x64 - run plan Task 1 first"
+}
+$GpuFiles = @("whisper-cli.exe", "whisper.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll")
+$GpuArgs = @()
+foreach ($f in $GpuFiles) {
+    $src = Join-Path $Native $f
+    if (-not (Test-Path $src)) { throw "GPU binary missing: $src" }
+    $GpuArgs += "--add-binary"
+    $GpuArgs += "$src;whisper-vulkan"
+}
+
 & $PyInstaller --noconfirm --onefile --windowed --name StreamTranscriber `
     --collect-all faster_whisper `
     --collect-all ctranslate2 `
     --collect-all tokenizers `
     --collect-all av `
     --collect-all onnxruntime `
+    @GpuArgs `
     (Join-Path $Root "gui_app.py")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed: $LASTEXITCODE" }
 
