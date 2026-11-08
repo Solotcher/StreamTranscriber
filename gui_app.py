@@ -49,6 +49,18 @@ POLL_MS = 100
 LOAD_TIMEOUT_SEC = 10
 
 
+def install_callback_exception_logging(root) -> None:
+    """Tkinter 콜백 예외를 app.log에 기록 — windowed exe는 stderr가 없어 조용히 사라진다."""
+
+    def _report_callback_exception(exc, val, tb) -> None:
+        import traceback
+
+        detail = "".join(traceback.format_exception(exc, val, tb)).strip()
+        append_app_log(f"Tkinter 콜백 예외: {type(val).__name__}: {val}\n{detail}")
+
+    root.report_callback_exception = _report_callback_exception
+
+
 def create_root(prefer_dnd: bool = True):
     """앱 루트 창 생성 — tkinterdnd2 사용 가능 시 DnD 지원 루트, 아니면 기본 tk.Tk() 폴백."""
     if prefer_dnd:
@@ -57,11 +69,13 @@ def create_root(prefer_dnd: bool = True):
 
             root = TkinterDnD.Tk()
             root._dnd_enabled = True
+            install_callback_exception_logging(root)
             return root
         except Exception as exc:  # noqa: BLE001 — TclError·임포트 부재 모두 폴백 대상(스펙 §설계)
-            append_app_log(f"tkinterdnd2 초기화 실패 — 드래그 추가 비활성로 폴백: {type(exc).__name__}: {exc}")
+            append_app_log(f"tkinterdnd2 초기화 실패 — 드래그 추가 비활성 상태로 폴백: {type(exc).__name__}: {exc}")
     root = tk.Tk()
     root._dnd_enabled = False
+    install_callback_exception_logging(root)
     return root
 
 

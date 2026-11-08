@@ -184,3 +184,17 @@ def test_on_drop_ignored_while_batch_running(tmp_path):
     assert added == []
     assert split_inputs == []  # 파싱 자체도 수행하지 않는다
     assert logs == ["변환 중에는 드래그 추가가 불가합니다 — 현재 배치 종료 후 다시 시도하세요"]
+
+
+def test_callback_exception_is_written_to_app_log(monkeypatch):
+    """windowed exe는 stderr가 없어 Tkinter 콜백 예외가 조용히 사라진다 — app.log로 기록한다."""
+    logs = []
+    monkeypatch.setattr(gui_app, "append_app_log", lambda message: logs.append(message))
+    root = FakeTk()
+    gui_app.install_callback_exception_logging(root)
+    try:
+        raise ValueError("boom")
+    except ValueError as exc:
+        root.report_callback_exception(type(exc), exc, exc.__traceback__)
+    assert logs and "Tkinter 콜백 예외" in logs[0]
+    assert "boom" in logs[0]
