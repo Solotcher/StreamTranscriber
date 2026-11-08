@@ -7,8 +7,13 @@ transcriber_core의 포맷/검증 계약을 재사용하며, faster-whisper CPU 
 from __future__ import annotations
 
 import json
+import os
+import queue
+import re
+import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import wave
 from collections.abc import Callable
@@ -135,6 +140,118 @@ def find_whisper_cli() -> Path | None:
 
 
 _WAV_TARGET_RATE = 16000
+
+STALL_TIMEOUT_SEC = 600
+# cli.cpp v1.9.5: fprintf(stderr, "%s: progress = %3d%%\n", __func__, progress)
+PROGRESS_RE = re.compile(r"progress =\s*(\d+)%")
+CLI_OUT_FLAG = "-of"
+
+
+class VulkanTranscribeError(RuntimeError):
+    """whisper-cli 실행 실패 — 기동 불가·비정상 종료·JSON 부재·정지 감시를 포괄한다."""
+
+
+class VulkanCancelledError(RuntimeError):
+    """사용자 취소로 whisper-cli를 종료했다 — 호출부는 cancelled 결과로 변환한다."""
+
+
+def build_cli_args(model: Path, wav: Path, out_prefix: Path, vad_model: Path) -> list[str]:
+    """whisper-cli 인자 — faster-whisper 고정값과의 대응은 스펙 §6 (ko/beam5/no-context/VAD)."""
+    return [
+        "-m", str(model),
+        "-f", str(wav),
+        "-l", "ko",
+        "-bs", "5",
+        "-mc", "0",
+        "--vad", "-vm", str(vad_model),
+        "-pp",
+        "-oj",
+        "-of", str(out_prefix),
+    ]
+
+
+def _json_path_from_args(args: list[str]) -> Path:
+    """args의 -of 접미 경로에서 whisper-cli가 쓸 JSON 경로를 유도한다."""
+    if CLI_OUT_FLAG not in args:
+        raise VulkanTranscribeError("args에 -of(출력 접두 경로)가 없습니다")
+    return Path(str(args[args.index(CLI_OUT_FLAG) + 1]) + ".json")
+
+
+def run_whisper_cli(
+    cli: Path,
+    args: list[str],
+    on_progress: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    popen_factory: Callable[..., object] | None = None,
+    stall_timeout_sec: int = STALL_TIMEOUT_SEC,
+) -> Path:
+    """whisper-cli를 서브프로세스로 실행한다 — 성공 시 JSON 경로 반환.
+
+    stderr는 reader 스레드가 큐로 넘기고 본 루프는 0.5초 폴링으로 (a) 진행률 파싱
+    (b) 취소(≤0.5초 반응) (c) stall_timeout_sec 무출력 감시를 수행한다.
+    성공 판정은 returncode AND JSON 존재 — 알 수 없는 인자가 exit(0)하는 cli.cpp 함정 대응.
+    """
+    if popen_factory is None:
+        popen_factory = subprocess.Popen
+    json_path = _json_path_from_args(args)
+    cmd = [str(cli), *args]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = popen_factory(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags,
+    )
+    lines_queue: queue.Queue = queue.Queue()
+    stderr_lines: list[str] = []
+    _EOF = object()
+
+    def _drain_stderr() -> None:
+        try:
+            for raw in proc.stderr:
+                line = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
+                stderr_lines.append(line)
+                lines_queue.put(line)
+        finally:
+            lines_queue.put(_EOF)
+
+    def _drain_stdout() -> None:
+        try:
+            for _ in proc.stdout:
+                pass
+        except Exception:  # noqa: BLE001 — 파이프 소진이 목적이라 무시가 계약
+            pass
+
+    threading.Thread(target=_drain_stderr, daemon=True).start()
+    threading.Thread(target=_drain_stdout, daemon=True).start()
+
+    last_output = time.monotonic()
+    while True:
+        try:
+            got = lines_queue.get(timeout=0.5)
+        except queue.Empty:
+            got = None
+        if cancel_event is not None and cancel_event.is_set():
+            proc.kill()
+            raise VulkanCancelledError("전사 취소 요청 — whisper-cli 종료")
+        if got is _EOF:
+            break
+        if got is None:
+            if time.monotonic() - last_output > stall_timeout_sec:
+                proc.kill()
+                raise VulkanTranscribeError(
+                    f"정지 감시({stall_timeout_sec}초 무출력) — whisper-cli 강제 종료"
+                )
+            continue
+        last_output = time.monotonic()
+        match = PROGRESS_RE.search(got)
+        if match is not None and on_progress is not None:
+            on_progress(int(match.group(1)))
+
+    returncode = proc.wait()
+    if returncode == 0 and json_path.is_file():
+        return json_path
+    tail = "".join(stderr_lines[-10:]).strip()[-500:]
+    raise VulkanTranscribeError(
+        f"whisper-cli 실패 (rc={returncode}) — {tail or 'stderr 출력 없음'}"
+    )
 
 
 def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
