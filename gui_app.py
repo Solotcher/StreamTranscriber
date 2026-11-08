@@ -47,6 +47,32 @@ from whisper_cpp_engine import (
 POLL_MS = 100
 LOAD_TIMEOUT_SEC = 10
 
+
+def create_root(prefer_dnd: bool = True):
+    """앱 루트 창 생성 — tkinterdnd2 사용 가능 시 DnD 지원 루트, 아니면 기본 tk.Tk() 폴백."""
+    if prefer_dnd:
+        try:
+            from tkinterdnd2 import TkinterDnD
+
+            root = TkinterDnD.Tk()
+            root._dnd_enabled = True
+            return root
+        except Exception as exc:  # noqa: BLE001 — TclError·임포트 부재 모두 폴백 대상(스펙 §설계)
+            append_app_log(f"tkinterdnd2 초기화 실패 — 드래그 추가 비활성로 폴백: {type(exc).__name__}: {exc}")
+    root = tk.Tk()
+    root._dnd_enabled = False
+    return root
+
+
+def register_drop_target(root, handler) -> None:
+    """창 전체에 파일 드롭을 등록한다 — DnD 비활성 루트면 생략(버튼 경로만 동작)."""
+    if not getattr(root, "_dnd_enabled", False):
+        return
+    from tkinterdnd2 import DND_FILES
+
+    root.drop_target_register(DND_FILES)
+    root.bind("<<Drop>>", lambda event: handler(event.data))
+
 STATUS_PENDING = "대기"
 STATUS_RUNNING = "변환 중…"
 STATUS_DONE_EXISTING = "완료(기존)"
@@ -485,7 +511,7 @@ def main() -> None:
     """GUI 진입점 — 크래시 로깅 설치 후 Tk 루프 진입."""
     install_crash_logging()
     append_app_log("앱 시작")
-    root = tk.Tk()
+    root = create_root()
     TranscriberApp(root)
     root.mainloop()
 
