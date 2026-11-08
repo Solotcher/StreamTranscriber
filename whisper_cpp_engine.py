@@ -6,6 +6,7 @@ transcriber_core의 포맷/검증 계약을 재사용하며, faster-whisper CPU 
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 # 모델 id → (GGUF 파일명, 정확한 바이트 크기 — HF API 실측 2026-11-08)
@@ -42,3 +43,31 @@ def vad_model_path() -> Path:
 def gguf_url(filename: str) -> str:
     """HF whisper.cpp 저장소의 GGUF 다운로드 URL."""
     return f"{_GGUF_BASE_URL}/{filename}"
+
+
+def parse_transcription_json(json_text: str) -> list[tuple[float, str]]:
+    """whisper-cli -oj JSON을 (시작초, 텍스트) 리스트로 변환한다 — 빈 텍스트 세그먼트는 건너뛴다.
+
+    offsets.from/to는 밀리초(v1.9.5 cli.cpp의 t0*10 출력 계약). faster-whisper의
+    seg.text strip 처리와 동일하게 앞뒤 공백을 제거한다.
+    """
+    data = json.loads(json_text)
+    segments: list[tuple[float, str]] = []
+    for entry in data.get("transcription", []):
+        text = entry.get("text", "").strip()
+        if not text:
+            continue
+        start_sec = entry["offsets"]["from"] / 1000
+        segments.append((start_sec, text))
+    return segments
+
+
+def build_header_gpu(video_name: str, model_id: str, language: str) -> str:
+    """GPU 경로 스크립트 머리 — 검증기는 1~2행만 검사하므로 3행 엔진 표기 변형은 안전하다."""
+    return "\n".join(
+        [
+            "# 대화 스크립트",
+            f"# 원본: {video_name}",
+            f"# 모델: {model_id} (whisper.cpp Vulkan) / 언어: {language}",
+        ]
+    )
