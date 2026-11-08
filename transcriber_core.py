@@ -24,6 +24,36 @@ PLAN_TRANSCRIBE = "transcribe"
 PLAN_SKIP = "skip"
 PLAN_RETRANSCRIBE = "retranscribe"
 
+
+@dataclass
+class DropPlan:
+    """드롭 분류 결과 — 추가 대상 영상과 제외 항목(파일명) 목록."""
+
+    videos: list[Path]
+    excluded: list[str]
+
+
+def plan_drop(paths: list[Path]) -> DropPlan:
+    """드롭된 경로를 분류한다 — mp4(대소문자 무관)는 추가, 폴더는 내부 mp4 전체로 확장.
+
+    폴더 확장은 collect_mp4s 계약(하위 폴더 비재귀, 이름순)을 그대로 따른다.
+    빈 폴더는 추가 대상이 없으므로 excluded로 보고한다. 입력 순서는 유지된다.
+    """
+    videos: list[Path] = []
+    excluded: list[str] = []
+    for path in paths:
+        if path.is_dir():
+            inner = collect_mp4s(path)
+            if inner:
+                videos.extend(inner)
+            else:
+                excluded.append(path.name)
+        elif path.suffix.lower() == ".mp4":
+            videos.append(path)
+        else:
+            excluded.append(path.name)
+    return DropPlan(videos=videos, excluded=excluded)
+
 COVERAGE_SLACK_SEC = 300
 MAX_GAP_SEC = 600
 SEG_RE = re.compile(r"^\[(\d{2}):(\d{2}):(\d{2})\] ")
