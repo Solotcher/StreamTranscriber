@@ -65,14 +65,51 @@ def create_root(prefer_dnd: bool = True):
     return root
 
 
-def register_drop_target(root, handler) -> None:
-    """창 전체에 파일 드롭을 등록한다 — DnD 비활성 루트면 생략(버튼 경로만 동작)."""
+def _dnd_bind_is_tkdnd_aware(root) -> bool:
+    """바인딩 스크립트가 tkdnd 치환 코드를 담는지 확인 — 표준 tkinter bind 판별용.
+
+    tkdnd 치환 코드 %e( 이벤트명 )는 dnd_bind 스크립트에만 있고,
+    표준 tkinter bind 스크립트에는 Tk 전용 코드( %# %f %h %k %s %w %E %K %N )가 있다.
+    """
+    script = root.tk.call("bind", root._w, "<<Drop>>")
+    return "%e" in script
+
+
+def register_drop_target(root, handler) -> bool:
+    """창 전체에 파일 드롭을 등록한다 — 성공 여부를 반환(자가검증 실패 시 False).
+
+    tkdnd는 <<Drop>> 를 event generate 하지 않고 bind 스크립트를 치환·평가한다.
+    표준 tkinter bind 를 쓰면 콜백이 실행조차 되지 않고 조용히 실패한다.
+    """
     if not getattr(root, "_dnd_enabled", False):
-        return
+        return False
     from tkinterdnd2 import DND_FILES
 
+    dnd_bind = getattr(root, "dnd_bind", None)
+    if dnd_bind is None:
+        append_app_log("드래그 등록 실패 — tkinterdnd2 dnd_bind 없음 (표준 bind는 tkdnd와 호환되지 않음)")
+        return False
+
     root.drop_target_register(DND_FILES)
-    root.bind("<<Drop>>", lambda event: handler(event.data))
+
+    def _on_drop_event(event) -> str:
+        handler(event.data)
+        return "copy"  # tkdnd는 drop action 반환을 요구한다
+
+    dnd_bind("<<Drop>>", _on_drop_event)
+
+    if not _dnd_bind_is_tkdnd_aware(root):
+        root.drop_target_unregister()
+        append_app_log("드래그 등록 실패 — 바인딩 스크립트에 tkdnd 치환 코드(%e)가 없음")
+        return False
+    return True
+
+
+def _dnd_unavailable_message(root) -> str:
+    """드롭 등록 실패 사유를 사용자 문구로 반환 — GUI 로그 표시용."""
+    if getattr(root, "_dnd_enabled", False):
+        return "드래그 추가 등록에 실패했습니다 — 로그(app.log)를 확인하세요"
+    return "드래그 추가를 사용할 수 없습니다 — 📁 파일 추가 버튼을 사용하세요"
 
 STATUS_PENDING = "대기"
 STATUS_RUNNING = "변환 중…"
@@ -127,7 +164,8 @@ class TranscriberApp:
         root.minsize(720, 480)
         self._build_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        register_drop_target(self.root, self._on_drop)
+        if not register_drop_target(self.root, self._on_drop):
+            self._log(_dnd_unavailable_message(self.root))
         self.root.after(POLL_MS, self._poll_ui_queue)
 
     # ---------- 위젯 구성 ----------

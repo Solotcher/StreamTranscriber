@@ -7,32 +7,93 @@ from tkinterdnd2 import DND_FILES
 
 
 class FakeTk:
-    def __init__(self):
+    """tkinter 루트를 흉내내는 테스트 더블 — 표준 bind 와 dnd_bind 를 구분해 기록한다."""
+
+    def __init__(self, bind_script=None, has_dnd_bind=True):
         self.registered = []
-        self.bound = []
+        self.unregistered = []
+        self.plain_bound = []
+        self.dnd_bound = []
         self._dnd_enabled = True
+        self._w = ".fake"
+        self._bind_script = (
+            bind_script
+            if bind_script is not None
+            else "cb %A %a %b %C %c {%CST} {%CTT} %D %e {%L} {%m} {%ST} %T {%t} {%TT} %W %X %Y"
+        )
+        self.tk = types.SimpleNamespace(call=self._tk_call)
+        if not has_dnd_bind:
+            self.dnd_bind = None
+
+    def _tk_call(self, *args):
+        return self._bind_script
 
     def drop_target_register(self, *what):
         self.registered.append(what)
 
+    def drop_target_unregister(self):
+        self.unregistered.append(True)
+
     def bind(self, sequence, func):
-        self.bound.append((sequence, func))
+        self.plain_bound.append((sequence, func))
+
+    def dnd_bind(self, sequence, func):
+        self.dnd_bound.append((sequence, func))
 
 
 def test_register_drop_target_binds_drop_event():
     root = FakeTk()
     seen = []
-    gui_app.register_drop_target(root, seen.append)
+    assert gui_app.register_drop_target(root, seen.append) is True
     assert root.registered == [(DND_FILES,)]
-    assert root.bound and root.bound[0][0] == "<<Drop>>"
+    assert len(root.dnd_bound) == 1
+    assert root.dnd_bound[0][0] == "<<Drop>>"
+    assert root.plain_bound == []
 
 
 def test_register_skipped_when_dnd_disabled():
     root = FakeTk()
     root._dnd_enabled = False
-    gui_app.register_drop_target(root, lambda data: None)
-    assert root.bound == []
+    assert gui_app.register_drop_target(root, lambda data: None) is False
+    assert root.dnd_bound == []
     assert root.registered == []
+
+
+def test_dnd_callback_passes_data_and_returns_copy():
+    root = FakeTk()
+    seen = []
+    gui_app.register_drop_target(root, seen.append)
+    _, func = root.dnd_bound[0]
+    event = types.SimpleNamespace(data="{C:\\a b.mp4}")
+    assert func(event) == "copy"
+    assert seen == ["{C:\\a b.mp4}"]
+
+
+def test_register_fails_when_bind_script_is_plain_tkinter_form(monkeypatch):
+    """표준 tkinter bind 스크립트(tkdnd 치환 코드 %e 없음)는 등록 실패로 판정한다."""
+    logs = []
+    monkeypatch.setattr(gui_app, "append_app_log", lambda message: logs.append(message))
+    root = FakeTk(
+        bind_script='if {"[cb %# %b %f %h %k %s %t %w %x %y %A %E %K %N %W %T %X %Y %D]" == "break"} break'
+    )
+    assert gui_app.register_drop_target(root, lambda data: None) is False
+    assert root.unregistered
+    assert any("드래그 등록 실패" in message for message in logs)
+
+
+def test_register_fails_when_dnd_bind_missing(monkeypatch):
+    logs = []
+    monkeypatch.setattr(gui_app, "append_app_log", lambda message: logs.append(message))
+    root = FakeTk(has_dnd_bind=False)
+    assert gui_app.register_drop_target(root, lambda data: None) is False
+    assert any("드래그 등록 실패" in message for message in logs)
+
+
+def test_dnd_unavailable_message_distinguishes_failure():
+    root = FakeTk()
+    assert "실패" in gui_app._dnd_unavailable_message(root)
+    root._dnd_enabled = False
+    assert "버튼" in gui_app._dnd_unavailable_message(root)
 
 
 def test_on_drop_routes_braced_paths(tmp_path):
