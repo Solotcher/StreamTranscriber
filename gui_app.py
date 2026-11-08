@@ -26,6 +26,7 @@ from transcriber_core import (
     is_complete,
     load_model,
     model_id_for,
+    plan_drop,
     prevent_sleep,
     probe_duration,
     plan_for,
@@ -126,6 +127,7 @@ class TranscriberApp:
         root.minsize(720, 480)
         self._build_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        register_drop_target(self.root, self._on_drop)
         self.root.after(POLL_MS, self._poll_ui_queue)
 
     # ---------- 위젯 구성 ----------
@@ -490,6 +492,22 @@ class TranscriberApp:
         fails = sum(1 for r in self.rows if r.status.startswith("검증 FAIL"))
         self.overall_bar["value"] = 100.0 if fails == 0 and done else self.overall_bar["value"]
         self._log(f"배치 종료 — 완료 {done} / 검증 FAIL {fails} / 전체 {len(self.rows)}")
+
+    def _on_drop(self, drop_data: str) -> None:
+        """드롭 이벤트 처리 — 파싱은 tk.splitlist, 분류는 plan_drop, 추가는 기존 _add_files 계약.
+
+        추가 알림은 _add_files 로그에 일임하고, 제외가 있을 때만 별도 로그를 남긴다.
+        처리 중 예외는 로그로 남기고 앱 생존을 최우선한다(스펙 §설계 실패 처리).
+        """
+        try:
+            raw_paths = self.root.tk.splitlist(drop_data)
+            plan = plan_drop([Path(p) for p in raw_paths])
+        except Exception as exc:  # noqa: BLE001 — 드롭 데이터는 외부 입력, 앱 생존 우선
+            self._log(f"드롭 처리 오류: {type(exc).__name__}: {exc}")
+            return
+        self._add_files(plan.videos)
+        if plan.excluded:
+            self._log(f"드래그 제외: mp4 아님 {len(plan.excluded)}개")
 
     def _log(self, message: str) -> None:
         append_app_log(message)
