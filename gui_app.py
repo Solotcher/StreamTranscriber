@@ -33,6 +33,14 @@ from transcriber_core import (
     transcript_path_for,
     verify_transcript,
 )
+from whisper_cpp_engine import (
+    DEVICE_CHOICES,
+    VulkanTranscribeError,
+    device_id_for,
+    find_whisper_cli,
+    resolve_device,
+    transcribe_video_gpu,
+)
 
 POLL_MS = 100
 LOAD_TIMEOUT_SEC = 10
@@ -84,6 +92,7 @@ class TranscriberApp:
         self.worker: threading.Thread | None = None
         self.model = None
         self.active_model_id: str | None = None
+        self.gpu_disabled = False
         root.title("방송 스크립트 변환기")
         root.geometry("840x580")
         root.minsize(720, 480)
@@ -113,6 +122,12 @@ class TranscriberApp:
         )
         self.model_combo.current(0)
         self.model_combo.pack(side="left")
+        ttk.Label(bar, text="장치:").pack(side="left", padx=(12, 4))
+        self.device_combo = ttk.Combobox(
+            bar, values=[display for display, _ in DEVICE_CHOICES], state="readonly", width=12
+        )
+        self.device_combo.current(0)
+        self.device_combo.pack(side="left")
 
     def _build_tree(self) -> None:
         frame = ttk.Frame(self.root, padding=(6, 0))
@@ -236,10 +251,20 @@ class TranscriberApp:
             messagebox.showinfo("알림", "먼저 MP4를 추가하세요.")
             return
         model_id = self._selected_model_id()  # 위젯 읽기는 메인 스레드에서만 — 워커엔 값으로 전달
+        device_selection = device_id_for(self.device_combo.get())
+        if device_selection == "gpu" and find_whisper_cli() is None:
+            messagebox.showerror(
+                "GPU 사용 불가",
+                "GPU 바이너리(whisper-cli)를 찾을 수 없습니다.\n"
+                "빌드되지 않았거나 손상되었습니다 — 장치를 자동 또는 CPU로 바꾸세요.",
+            )
+            return
         self.cancel_event = threading.Event()
         self._set_editing_enabled(False)
         self.start_btn.configure(text="■ 취소", command=self._on_cancel)
-        self.worker = threading.Thread(target=self._run_batch, args=(model_id,), daemon=True)
+        self.worker = threading.Thread(
+            target=self._run_batch, args=(model_id, device_selection), daemon=True
+        )
         self.worker.start()
 
     def _on_cancel(self) -> None:
@@ -250,29 +275,45 @@ class TranscriberApp:
         state = "normal" if enabled else "disabled"
         for btn in (self.add_files_btn, self.add_folder_btn, self.remove_btn):
             btn.configure(state=state)
-        self.model_combo.configure(state="readonly" if enabled else "disabled")
+        for combo in (self.model_combo, self.device_combo):
+            combo.configure(state="readonly" if enabled else "disabled")
 
-    def _run_batch(self, model_id: str) -> None:
-        """워커 스레드 본체 — 위젯 접근 금지(모델 id는 시작 시 메인 스레드에서 전달받는다)."""
+    def _ensure_cpu_model(self, config: TranscribeConfig) -> None:
+        """CPU 모델 지연 로드 — 기존 배치 시작 로직을 GPU 폴백 시점에도 재사용하기 위해 분리."""
+        if self.active_model_id != config.model_id:
+            self._emit(("log", f"모델 로드 중… ({config.model_id} — 캐시 없으면 다운로드)"))
+            self.model = load_model(config)
+            self.active_model_id = config.model_id
+
+    def _run_batch(self, model_id: str, device_selection: str) -> None:
+        """워커 스레드 본체 — 위젯 접근 금지(모델 id·장치는 시작 시 메인 스레드에서 전달받는다)."""
         try:
             config = TranscribeConfig(model_id=model_id)
-            if self.active_model_id != config.model_id:
-                self._emit(("log", f"모델 로드 중… ({config.model_id} — 캐시 없으면 다운로드)"))
-                self.model = load_model(config)
-                self.active_model_id = config.model_id
+            gpu_cli_present = find_whisper_cli() is not None
+            self.gpu_disabled = False
+            if resolve_device(device_selection, gpu_cli_present, self.gpu_disabled) == "cpu":
+                self._ensure_cpu_model(config)
             prevent_sleep()
             for index, row in enumerate(self.rows):
                 if self.cancel_event.is_set():
                     break
-                self._process_row(index, row, config)
+                device = resolve_device(device_selection, gpu_cli_present, self.gpu_disabled)
+                self._process_row(index, row, config, device, device_selection)
         except Exception as exc:
             self._emit(("log", f"배치 오류: {type(exc).__name__}: {exc}"))
         finally:
             allow_sleep()
             self._emit(("batch_done",))
 
-    def _process_row(self, index: int, row: FileRow, config: TranscribeConfig) -> None:
-        """큐 1건 처리 — 스킵/재변환 판정은 plan_for에 위임하고 결과 상태를 결정한다."""
+    def _process_row(
+        self,
+        index: int,
+        row: FileRow,
+        config: TranscribeConfig,
+        device: str,
+        device_selection: str,
+    ) -> None:
+        """큐 1건 처리 — 장치별 엔진 분기 + 자동 폴백 정책(스펙 §6)."""
         action = plan_for(row.video, frozenset(self.failed_stems))
         if action == PLAN_SKIP:
             return
@@ -281,21 +322,70 @@ class TranscriberApp:
         self._emit(("status", index, STATUS_RUNNING))
         started = time.monotonic()
         try:
-            outcome = transcribe_video(
-                self.model,
-                row.video,
-                config,
-                on_progress=lambda cur, total, n, i=index, t0=started: self._emit(
-                    ("progress", i, cur, total, time.monotonic() - t0)
-                ),
-                cancel_event=self.cancel_event,
-            )
+            if device == "gpu":
+                outcome = self._transcribe_row_gpu(index, row, config, started)
+            else:
+                outcome = self._transcribe_row_cpu(index, row, config, started)
+        except VulkanTranscribeError as exc:
+            if device_selection != "auto":
+                self._emit(("status", index, f"실패(GPU 오류: {exc})"))
+                self._emit(("log", f"GPU 오류: {row.video.name} — {type(exc).__name__}: {exc}"))
+                self._emit(("log", "CPU로 시도하려면 장치를 CPU로 변경하세요."))
+                return
+            self.gpu_disabled = True
+            self._emit(("log", f"GPU 실패({exc}) — 이 배치는 CPU로 계속합니다"))
+            try:
+                outcome = self._transcribe_row_cpu(index, row, config, started)
+            except Exception as cpu_exc:
+                reason = f"{type(cpu_exc).__name__}: {cpu_exc}"
+                self._emit(("status", index, f"실패({reason})"))
+                self._emit(("log", f"변환 실패: {row.video.name} — {reason}"))
+                return
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
             self._emit(("status", index, f"실패({reason})"))
             self._emit(("log", f"변환 실패: {row.video.name} — {reason}"))
             return
         self._finish_row(index, row, outcome)
+
+    def _transcribe_row_gpu(
+        self,
+        index: int,
+        row: FileRow,
+        config: TranscribeConfig,
+        started: float,
+    ):
+        cli_path = find_whisper_cli()
+        assert cli_path is not None  # resolve_device("gpu")는 CLI 존재를 전제한다
+        return transcribe_video_gpu(
+            row.video,
+            config.model_id,
+            config.language,
+            cli_path,
+            on_progress=lambda cur, total, n, i=index, t0=started: self._emit(
+                ("progress", i, cur, total, time.monotonic() - t0)
+            ),
+            cancel_event=self.cancel_event,
+            log=lambda message: self._emit(("log", message)),
+        )
+
+    def _transcribe_row_cpu(
+        self,
+        index: int,
+        row: FileRow,
+        config: TranscribeConfig,
+        started: float,
+    ):
+        self._ensure_cpu_model(config)
+        return transcribe_video(
+            self.model,
+            row.video,
+            config,
+            on_progress=lambda cur, total, n, i=index, t0=started: self._emit(
+                ("progress", i, cur, total, time.monotonic() - t0)
+            ),
+            cancel_event=self.cancel_event,
+        )
 
     def _finish_row(self, index: int, row: FileRow, outcome: object) -> None:
         """전사 결과를 검증해 상태를 확정한다 — OK면 실패 이력을 해제한다."""

@@ -181,6 +181,40 @@ def build_cli_args(model: Path, wav: Path, out_prefix: Path, vad_model: Path) ->
     ]
 
 
+_CLI_OUT_FLAG = "-of"
+
+# 장치 선택 — 표시명과 id (model_id_for와 동일한 표시명→id 계약)
+DEVICE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("자동(기본)", "auto"),
+    ("GPU(Vulkan)", "gpu"),
+    ("CPU", "cpu"),
+)
+
+
+def device_id_for(display: str) -> str:
+    """장치 표시명을 id로 변환한다 (미등록 표시명은 ValueError)."""
+    for known_display, device_id in DEVICE_CHOICES:
+        if known_display == display:
+            return device_id
+    raise ValueError(f"알 수 없는 장치 표시명: {display}")
+
+
+def resolve_device(selection: str, gpu_cli_present: bool, gpu_disabled: bool) -> str:
+    """배치(또는 파일)의 실제 장치를 결정한다 — 스펙 §6 정책.
+
+    auto: CLI 존재 + 세션 실패 이력 없음 → gpu, 아니면 cpu (조용한 폴백이 설계)
+    gpu: 항상 gpu — CLI 부재는 caller가 시작 전 차단, 세션 실패 이력과 무관
+    cpu: 항상 cpu
+    """
+    if selection == "cpu":
+        return "cpu"
+    if selection == "gpu":
+        return "gpu"
+    if gpu_cli_present and not gpu_disabled:
+        return "gpu"
+    return "cpu"
+
+
 def _json_path_from_args(args: list[str]) -> Path:
     """args의 -of 접미 경로에서 whisper-cli가 쓸 JSON 경로를 유도한다."""
     if CLI_OUT_FLAG not in args:
