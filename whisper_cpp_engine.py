@@ -10,14 +10,24 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 import wave
 from collections.abc import Callable
 from pathlib import Path
+
+from transcriber_core import (
+    TranscribeOutcome,
+    build_footer,
+    format_segment,
+    partial_path_for,
+    transcript_path_for,
+)
 
 # 모델 id → (GGUF 파일명, 정확한 바이트 크기 — HF API 실측 2026-11-08)
 # large-v3: ggerganov/whisper.cpp q5_0 / small: q5_1 (small에는 q5_0 변형이 없다)
@@ -29,6 +39,7 @@ GGUF_MODEL_MAP: dict[str, tuple[str, int]] = {
 # silero VAD — whisper.cpp 공식 VAD 다운로더(models/download-vad-model.sh v1.9.5)와 동일 원본
 VAD_MODEL_FILENAME: str = "ggml-silero-v5.1.2.bin"
 VAD_MODEL_URL: str = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"
+VAD_MODEL_SIZE: int = 885098  # HEAD 실측 2026-11-08
 
 _GGUF_BASE_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
 
@@ -252,6 +263,129 @@ def run_whisper_cli(
     raise VulkanTranscribeError(
         f"whisper-cli 실패 (rc={returncode}) — {tail or 'stderr 출력 없음'}"
     )
+
+
+_DOWNLOAD_LOG_STEPS = (25, 50, 75, 100)
+
+
+def _log_milestones(log: Callable[[str], None] | None, label: str):
+    """다운로드 진행을 25% 마일스톤으로만 로그에 남긴다 — GUI 로그 도배 방지."""
+    if log is None:
+        return None
+    emitted: list[int] = []
+
+    def on_progress(done: int, total: int) -> None:
+        if total <= 0:
+            return
+        pct = int(done / total * 100)
+        for step in _DOWNLOAD_LOG_STEPS:
+            if pct >= step and step not in emitted:
+                emitted.append(step)
+                log(f"{label} {step}% 완료")
+
+    return on_progress
+
+
+def _ensure_model(
+    path: Path,
+    url: str,
+    expected_size: int,
+    label: str,
+    log: Callable[[str], None] | None,
+    cancel_event: threading.Event | None,
+) -> None:
+    """모델 캐시가 없으면 다운로드한다 — 진행은 log 마일스톤, 취소는 즉시 반영."""
+    if path.is_file():
+        return
+    if log is not None:
+        log(f"{label} 다운로드 중… ({path.name})")
+    download_model(
+        url,
+        path,
+        expected_size,
+        on_progress=_log_milestones(log, label),
+        cancel_event=cancel_event,
+    )
+
+
+def transcribe_video_gpu(
+    video: Path,
+    model_id: str,
+    language: str,
+    cli_path: Path,
+    on_progress: Callable[[float, float, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> TranscribeOutcome:
+    """영상 1개를 whisper.cpp Vulkan으로 전사한다 — transcriber_core.transcribe_video와 같은 계약.
+
+    MP4 → PyAV로 16kHz WAV(ASCII 임시 경로) 추출 → whisper-cli 서브프로세스 → JSON 파싱 →
+    기존 TXT 포맷 기록 → 원자적 rename. 취소 시 .part(헤더만) 보존, txt 미생성.
+    VulkanTranscribeError는 그대로 전파한다(호출부 폴백 정책 소비 — 스펙 §6).
+    """
+    started = time.monotonic()
+    partial = partial_path_for(video)
+    work_dir = Path(tempfile.mkdtemp(prefix="st-gpu-"))
+    try:
+        wav_path = work_dir / "audio.wav"
+        duration_sec = extract_audio_to_wav(video, wav_path)
+
+        gguf_filename, gguf_size = GGUF_MODEL_MAP[model_id]  # 미등록 id는 ValueError
+        model_path = models_cache_dir() / gguf_filename
+        _ensure_model(model_path, gguf_url(gguf_filename), gguf_size,
+                      f"모델({model_id})", log, cancel_event)
+        _ensure_model(vad_model_path(), VAD_MODEL_URL, VAD_MODEL_SIZE,
+                      "VAD 모델", log, cancel_event)
+
+        out_prefix = work_dir / "out"
+
+        def _on_cli_progress(pct: int) -> None:
+            if on_progress is not None:
+                on_progress(pct / 100 * duration_sec, duration_sec, 0)
+
+        json_path = Path(run_whisper_cli(
+            cli_path,
+            build_cli_args(model_path, wav_path, out_prefix, vad_model_path()),
+            on_progress=_on_cli_progress,
+            cancel_event=cancel_event,
+        ))
+        segments = parse_transcription_json(json_path.read_text(encoding="utf-8"))
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _write_cancelled_part(partial, video, model_id, language,
+                                         duration_sec, started)
+
+        elapsed = time.monotonic() - started
+        with partial.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(build_header_gpu(video.name, model_id, language))
+            fh.write("\n\n")
+            for start_sec, text in segments:
+                fh.write(format_segment(start_sec, text) + "\n")
+            fh.write("\n")
+            fh.write(build_footer(len(segments), elapsed))
+        partial.replace(transcript_path_for(video))
+        return TranscribeOutcome(len(segments), elapsed, duration_sec, False)
+    except VulkanCancelledError:
+        return _write_cancelled_part(partial, video, model_id, language,
+                                     0.0, started)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _write_cancelled_part(
+    partial: Path,
+    video: Path,
+    model_id: str,
+    language: str,
+    duration_sec: float,
+    started: float,
+) -> TranscribeOutcome:
+    """취소 계약 — .part(헤더만) 보존, txt 미생성, 완성 계약 준수."""
+    elapsed = time.monotonic() - started
+    with partial.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(build_header_gpu(video.name, model_id, language))
+        fh.write("\n")
+    return TranscribeOutcome(0, elapsed, duration_sec, True)
 
 
 def extract_audio_to_wav(video: Path, out_wav: Path) -> float:

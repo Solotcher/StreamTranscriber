@@ -1,0 +1,106 @@
+"""transcribe_video_gpu 통합 테스트 — 하위 단계는 monkeypatch stub, 파일 시스템 계약을 핀다."""
+
+import json
+
+import pytest
+
+from transcriber_core import TranscribeOutcome, partial_path_for, transcript_path_for
+from whisper_cpp_engine import transcribe_video_gpu
+
+
+def make_video(tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    return video
+
+
+def patch_happy_engine(monkeypatch, tmp_path, segments):
+    import whisper_cpp_engine as eng
+
+    def fake_extract(video, out_wav):
+        out_wav.write_bytes(b"RIFF")
+        return 10.0
+
+    def fake_download(url, dest, expected_size, on_progress=None, cancel_event=None, fetcher=None):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"m")
+
+    def fake_run(cli, args, on_progress=None, cancel_event=None, popen_factory=None, stall_timeout_sec=600):
+        prefix = args[args.index("-of") + 1]
+        payload = {"transcription": [
+            {"offsets": {"from": int(s * 1000), "to": int((s + 1) * 1000)}, "text": f" {t} "}
+            for s, t in segments
+        ]}
+        with open(prefix + ".json", "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        return prefix + ".json"
+
+    monkeypatch.setattr(eng, "models_cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(eng, "extract_audio_to_wav", fake_extract)
+    monkeypatch.setattr(eng, "download_model", fake_download)
+    monkeypatch.setattr(eng, "run_whisper_cli", fake_run)
+
+
+def test_happy_path_writes_same_format_txt(tmp_path, monkeypatch):
+    patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕"), (1.0, "반가워")])
+    video = make_video(tmp_path)
+    outcome = transcribe_video_gpu(video, "large-v3", "ko", "cli")
+    assert isinstance(outcome, TranscribeOutcome) and not outcome.cancelled
+    assert outcome.segment_count == 2
+    txt = transcript_path_for(video)
+    lines = txt.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "# 대화 스크립트"
+    assert "[00:00:00] 안녕" in lines
+    assert "[00:00:01] 반가워" in lines
+    assert lines[-1].startswith("# 완료: 세그먼트 2개")
+    assert not partial_path_for(video).exists()
+
+
+def test_cancel_leaves_part_and_no_txt(tmp_path, monkeypatch):
+    import whisper_cpp_engine as eng
+
+    patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕")])
+
+    def fake_run_cancel(*args, **kwargs):
+        raise eng.VulkanCancelledError("취소")
+
+    monkeypatch.setattr(eng, "run_whisper_cli", fake_run_cancel)
+    video = make_video(tmp_path)
+    outcome = transcribe_video_gpu(video, "large-v3", "ko", "cli")
+    assert outcome.cancelled
+    assert partial_path_for(video).exists()
+    assert not transcript_path_for(video).exists()
+
+
+def test_engine_error_propagates(tmp_path, monkeypatch):
+    import whisper_cpp_engine as eng
+
+    patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕")])
+
+    def fake_run_fail(*args, **kwargs):
+        raise eng.VulkanTranscribeError("정지 감시")
+
+    monkeypatch.setattr(eng, "run_whisper_cli", fake_run_fail)
+    with pytest.raises(eng.VulkanTranscribeError):
+        transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
+
+
+def test_temp_wav_is_cleaned_up(tmp_path, monkeypatch):
+    patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕")])
+    import whisper_cpp_engine as eng
+    created: list = []
+    real_extract = eng.extract_audio_to_wav
+
+    def spy_extract(video, out_wav):
+        created.append(out_wav.parent)
+        return real_extract(video, out_wav)
+
+    # extract는 stub이므로 실제 임시 디렉터리 정리 검증은 work_dir 후보 폴더 스캔으로 대신한다
+    monkeypatch.setattr(eng, "extract_audio_to_wav", spy_extract)
+    transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
+    # st-gpu- 접두 임시 디렉터리가 남아 있지 않아야 한다
+    import tempfile
+    leftovers = [
+        p for p in __import__("pathlib").Path(tempfile.gettempdir()).glob("st-gpu-*")
+    ]
+    assert leftovers == []
