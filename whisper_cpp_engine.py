@@ -7,6 +7,10 @@ transcriber_core의 포맷/검증 계약을 재사용하며, faster-whisper CPU 
 from __future__ import annotations
 
 import json
+import sys
+import threading
+import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 # 모델 id → (GGUF 파일명, 정확한 바이트 크기 — HF API 실측 2026-11-08)
@@ -43,6 +47,90 @@ def vad_model_path() -> Path:
 def gguf_url(filename: str) -> str:
     """HF whisper.cpp 저장소의 GGUF 다운로드 URL."""
     return f"{_GGUF_BASE_URL}/{filename}"
+
+
+class ModelDownloadError(RuntimeError):
+    """GGUF/VAD 모델 다운로드 실패 — 취소·네트워크·크기 불일치를 포괄한다."""
+
+
+def download_model(
+    url: str,
+    dest: Path,
+    expected_size: int,
+    on_progress: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    fetcher: Callable[[str, Path, Callable[[int, int], None] | None, threading.Event | None], None] | None = None,
+) -> None:
+    """모델을 .part에 받은 뒤 원자적으로 rename한다 — 크기 검증 실패·취소·네트워크 오류 시 .part 정리.
+
+    fetcher 주입점: 테스트는 네트워크 없이 동작을 검증한다 (기본 _urllib_fetch).
+    완성본이 이미 있으면 아무 것도 하지 않는다 (재실행 시 재다운로드 방지).
+    """
+    if dest.is_file():
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    if fetcher is None:
+        fetcher = _urllib_fetch
+    try:
+        fetcher(url, part, on_progress, cancel_event)
+        actual = part.stat().st_size
+        if actual != expected_size:
+            raise ModelDownloadError(
+                f"다운로드 크기 불일치: {dest.name} (예상 {expected_size} / 실제 {actual})"
+            )
+        part.replace(dest)
+    except ModelDownloadError:
+        _discard_part(part)
+        raise
+    except BaseException as exc:  # 취소(KeyboardInterrupt)·네트워크 오류 전부 잔존 파일 없이 정리
+        _discard_part(part)
+        raise ModelDownloadError(f"다운로드 실패: {dest.name} — {type(exc).__name__}: {exc}") from exc
+
+
+def _discard_part(part: Path) -> None:
+    try:
+        part.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _urllib_fetch(
+    url: str,
+    part: Path,
+    on_progress: Callable[[int, int], None] | None,
+    cancel_event: threading.Event | None,
+) -> None:
+    """urllib 스트리밍 다운로드 — 64KB 청크, 취소 이벤트 즉시 반영."""
+    request = urllib.request.Request(url, headers={"User-Agent": "StreamTranscriber/1.0"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        with part.open("wb") as fh:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise KeyboardInterrupt("다운로드 취소 요청")
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                done += len(chunk)
+                if on_progress is not None:
+                    on_progress(done, total)
+
+
+def find_whisper_cli() -> Path | None:
+    """whisper-cli(Vulkan 빌드) 탐색 — PyInstaller 번들 → 개발 스테이징 순. 없으면 None."""
+    candidates = [
+        Path(getattr(sys, "_MEIPASS", "")) / "whisper-vulkan" / "whisper-cli.exe"
+        if getattr(sys, "_MEIPASS", "")
+        else None,
+        Path(__file__).parent / "native" / "whisper-vulkan-x64" / "whisper-cli.exe",
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.is_file():
+            return candidate
+    return None
 
 
 def parse_transcription_json(json_text: str) -> list[tuple[float, str]]:
