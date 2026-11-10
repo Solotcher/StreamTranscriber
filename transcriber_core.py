@@ -199,9 +199,9 @@ def write_subtitles(video: Path, rows, formats) -> list[Path]:
 
 
 def generate_subtitles_from_txt(txt: Path, video: Path, formats, video_duration: float | None = None) -> list[Path]:
-    """기존 TXT에서 자막을 만든다 — 이미 있는 자막은 건너뜀(수동 편집 보호). 기록한 경로 반환."""
+    """기존 TXT에서 자막을 만든다 — 이미 있는 자막(파일)은 건너뜀(수동 편집 보호). 기록한 경로 반환."""
     extensions = {"srt": SRT_EXTENSION, "smi": SMI_EXTENSION}
-    todo = tuple(fmt for fmt in formats if not video.with_suffix(extensions[fmt]).exists())
+    todo = tuple(fmt for fmt in formats if not video.with_suffix(extensions[fmt]).is_file())
     if not todo:
         return []
     rows = infer_ends(parse_txt_segments(txt), video_duration)

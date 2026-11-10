@@ -23,6 +23,7 @@ from transcriber_core import (
     allow_sleep,
     collect_mp4s,
     format_eta,
+    generate_subtitles_from_txt,
     is_complete,
     load_model,
     model_id_for,
@@ -33,6 +34,7 @@ from transcriber_core import (
     transcribe_video,
     transcript_path_for,
     verify_transcript,
+    write_subtitles,
 )
 from whisper_cpp_engine import (
     DEVICE_CHOICES,
@@ -223,6 +225,13 @@ class TranscriberApp:
         )
         self.device_combo.current(0)
         self.device_combo.pack(side="left")
+        ttk.Label(bar, text="자막:").pack(side="left", padx=(12, 4))
+        self.srt_var = tk.BooleanVar(value=False)
+        self.srt_check = ttk.Checkbutton(bar, text="SRT", variable=self.srt_var)
+        self.srt_check.pack(side="left")
+        self.smi_var = tk.BooleanVar(value=False)
+        self.smi_check = ttk.Checkbutton(bar, text="SMI", variable=self.smi_var)
+        self.smi_check.pack(side="left", padx=(6, 0))
 
     def _build_tree(self) -> None:
         frame = ttk.Frame(self.root, padding=(6, 0))
@@ -347,6 +356,7 @@ class TranscriberApp:
             return
         model_id = self._selected_model_id()  # 위젯 읽기는 메인 스레드에서만 — 워커엔 값으로 전달
         device_selection = device_id_for(self.device_combo.get())
+        subtitle_formats = self._subtitle_formats()  # 시작 시 한 번만 읽는다(스레드 안전)
         if device_selection == "gpu" and find_whisper_cli() is None:
             messagebox.showerror(
                 "GPU 사용 불가",
@@ -358,9 +368,18 @@ class TranscriberApp:
         self._set_editing_enabled(False)
         self.start_btn.configure(text="■ 취소", command=self._on_cancel)
         self.worker = threading.Thread(
-            target=self._run_batch, args=(model_id, device_selection), daemon=True
+            target=self._run_batch, args=(model_id, device_selection, subtitle_formats), daemon=True
         )
         self.worker.start()
+
+    def _subtitle_formats(self) -> tuple[str, ...]:
+        """체크박스에서 선택된 자막 형식 — 시작 시 메인 스레드에서 한 번만 읽는다."""
+        formats: list[str] = []
+        if self.srt_var.get():
+            formats.append("srt")
+        if self.smi_var.get():
+            formats.append("smi")
+        return tuple(formats)
 
     def _on_cancel(self) -> None:
         self.cancel_event.set()
@@ -372,6 +391,8 @@ class TranscriberApp:
             btn.configure(state=state)
         for combo in (self.model_combo, self.device_combo):
             combo.configure(state="readonly" if enabled else "disabled")
+        for check in (self.srt_check, self.smi_check):
+            check.configure(state=state)
 
     def _ensure_cpu_model(self, config: TranscribeConfig) -> None:
         """CPU 모델 지연 로드 — 기존 배치 시작 로직을 GPU 폴백 시점에도 재사용하기 위해 분리."""
@@ -380,7 +401,7 @@ class TranscriberApp:
             self.model = load_model(config)
             self.active_model_id = config.model_id
 
-    def _run_batch(self, model_id: str, device_selection: str) -> None:
+    def _run_batch(self, model_id: str, device_selection: str, subtitle_formats: tuple[str, ...]) -> None:
         """워커 스레드 본체 — 위젯 접근 금지(모델 id·장치는 시작 시 메인 스레드에서 전달받는다)."""
         try:
             config = TranscribeConfig(model_id=model_id)
@@ -393,7 +414,7 @@ class TranscriberApp:
                 if self.cancel_event.is_set():
                     break
                 device = resolve_device(device_selection, gpu_cli_present, self.gpu_disabled)
-                self._process_row(index, row, config, device, device_selection)
+                self._process_row(index, row, config, device, device_selection, subtitle_formats)
         except Exception as exc:
             self._emit(("log", f"배치 오류: {type(exc).__name__}: {exc}"))
         finally:
@@ -407,10 +428,12 @@ class TranscriberApp:
         config: TranscribeConfig,
         device: str,
         device_selection: str,
+        subtitle_formats: tuple[str, ...],
     ) -> None:
         """큐 1건 처리 — 장치별 엔진 분기 + 자동 폴백 정책(스펙 §6)."""
         action = plan_for(row.video, frozenset(self.failed_stems))
         if action == PLAN_SKIP:
+            self._finish_skip_subtitles(row, subtitle_formats)
             return
         if action == PLAN_RETRANSCRIBE:
             self._emit(("log", f"검증 FAIL 이력 — 덮어쓰기 재변환: {row.video.name}"))
@@ -441,7 +464,7 @@ class TranscriberApp:
             self._emit(("status", index, f"실패({reason})"))
             self._emit(("log", f"변환 실패: {row.video.name} — {reason}"))
             return
-        self._finish_row(index, row, outcome)
+        self._finish_row(index, row, outcome, subtitle_formats)
 
     def _transcribe_row_gpu(
         self,
@@ -482,12 +505,13 @@ class TranscriberApp:
             cancel_event=self.cancel_event,
         )
 
-    def _finish_row(self, index: int, row: FileRow, outcome: object) -> None:
+    def _finish_row(self, index: int, row: FileRow, outcome: object, subtitle_formats: tuple[str, ...]) -> None:
         """전사 결과를 검증해 상태를 확정한다 — OK면 실패 이력을 해제한다."""
         if outcome.cancelled:
             self._emit(("status", index, STATUS_CANCELLED))
             self._emit(("log", f"취소됨: {row.video.name} — .part 보존, 다음 실행 시 처음부터 재전사"))
             return
+        self._write_outcome_subtitles(row, outcome, subtitle_formats)
         result = verify_transcript(
             transcript_path_for(row.video), row.video.stem, outcome.duration_sec
         )
@@ -502,6 +526,39 @@ class TranscriberApp:
             summary = "; ".join(result.issues)
             self._emit(("status", index, f"검증 FAIL — {summary}"))
             self._emit(("log", f"검증 FAIL: {row.video.name} — {summary}"))
+
+    def _write_outcome_subtitles(self, row: FileRow, outcome: object, subtitle_formats: tuple[str, ...]) -> None:
+        """변환 성공 행 — 엔진이 준 정확한 종료 시각으로 자막을 항상 새로 기록한다.
+
+        자막 저장 실패는 행을 실패로 만들지 않는다 — TXT가 성공 계약의 본체다(스펙 §실패 처리).
+        """
+        if not subtitle_formats or not outcome.subtitle_rows:
+            return
+        try:
+            paths = write_subtitles(row.video, outcome.subtitle_rows, subtitle_formats)
+        except OSError as exc:
+            self._emit(("log", f"자막 저장 실패: {row.video.name} — {exc}"))
+            return
+        self._emit(("log", f"자막 저장: {row.video.name} — {', '.join(p.name for p in paths)}"))
+
+    def _finish_skip_subtitles(self, row: FileRow, subtitle_formats: tuple[str, ...]) -> None:
+        """완료(기존) 행 — 기존 TXT에서 자막을 생성한다(이미 있으면 건너뜀). 상태 표는 변화 없다."""
+        if not subtitle_formats:
+            return
+        try:
+            paths = generate_subtitles_from_txt(
+                transcript_path_for(row.video),
+                row.video,
+                subtitle_formats,
+                probe_duration(row.video),
+            )
+        except OSError as exc:
+            self._emit(("log", f"자막 저장 실패: {row.video.name} — {exc}"))
+            return
+        if paths:
+            self._emit(("log", f"자막 저장: {row.video.name} — {', '.join(p.name for p in paths)}"))
+        else:
+            self._emit(("log", f"자막 건너뜀(이미 존재): {row.video.name}"))
 
     # ---------- 이벤트 폴링(메인 스레드) ----------
 

@@ -219,6 +219,74 @@ def test_callback_exception_is_written_to_app_log(monkeypatch):
     assert "boom" in logs[0]
 
 
+def test_subtitle_formats_reads_checkboxes():
+    class FakeApp:
+        srt_var = types.SimpleNamespace(get=lambda: True)
+        smi_var = types.SimpleNamespace(get=lambda: False)
+
+    assert gui_app.TranscriberApp._subtitle_formats(FakeApp()) == ("srt",)
+
+    class Both(FakeApp):
+        smi_var = types.SimpleNamespace(get=lambda: True)
+
+    assert gui_app.TranscriberApp._subtitle_formats(Both()) == ("srt", "smi")
+
+    class NoneSelected(FakeApp):
+        srt_var = types.SimpleNamespace(get=lambda: False)
+
+    assert gui_app.TranscriberApp._subtitle_formats(NoneSelected()) == ()
+
+
+def test_finish_skip_subtitles_logs_written(tmp_path):
+    """스킵 행 자막 생성 — 존재하는 srt는 건너뛰고 smi만 새로 기록, '자막 저장' 로그."""
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x")
+    txt = tmp_path / "v.txt"
+    txt.write_text("# 대화 스크립트\n[00:00:00] 안녕\n", encoding="utf-8")
+    (tmp_path / "v.srt").write_text("수동 편집본", encoding="utf-8")  # srt 존재
+    events: list = []
+
+    class FakeApp:
+        _finish_skip_subtitles = gui_app.TranscriberApp._finish_skip_subtitles
+        _emit = staticmethod(lambda event: events.append(event))
+
+    FakeApp._finish_skip_subtitles(FakeApp(), types.SimpleNamespace(video=video), ("srt", "smi"))
+    written = [e for e in events if e[0] == "log" and "자막 저장" in e[1]]
+    assert written and ".smi" in written[0][1]
+    assert (tmp_path / "v.srt").read_text(encoding="utf-8") == "수동 편집본"  # 기존 파일 보존
+
+
+def test_finish_skip_subtitles_all_exist_logs_skip(tmp_path):
+    video = tmp_path / "v.mp4"
+    txt = tmp_path / "v.txt"
+    txt.write_text("# 대화 스크립트\n[00:00:00] 안녕\n", encoding="utf-8")
+    (tmp_path / "v.srt").write_text("x", encoding="utf-8")
+    (tmp_path / "v.smi").write_text("x", encoding="utf-8")
+    events: list = []
+
+    class FakeApp:
+        _finish_skip_subtitles = gui_app.TranscriberApp._finish_skip_subtitles
+        _emit = staticmethod(lambda event: events.append(event))
+
+    FakeApp._finish_skip_subtitles(FakeApp(), types.SimpleNamespace(video=video), ("srt", "smi"))
+    assert any(e[0] == "log" and "건너뜀" in e[1] for e in events)
+
+
+def test_finish_skip_subtitles_oserror_logged(tmp_path):
+    video = tmp_path / "v.mp4"
+    txt = tmp_path / "v.txt"
+    txt.write_text("# 대화 스크립트\n[00:00:00] 안녕\n", encoding="utf-8")
+    (tmp_path / "v.srt").mkdir()  # 같은 이름 디렉터 → 기록 실패
+    events: list = []
+
+    class FakeApp:
+        _finish_skip_subtitles = gui_app.TranscriberApp._finish_skip_subtitles
+        _emit = staticmethod(lambda event: events.append(event))
+
+    FakeApp._finish_skip_subtitles(FakeApp(), types.SimpleNamespace(video=video), ("srt",))
+    assert any(e[0] == "log" and "자막 저장 실패" in e[1] for e in events)
+
+
 def test_callback_exception_logging_keeps_tkinter_last_exception(monkeypatch):
     """표준 tkinter 의 sys.last_* 편의 기능과 콘솔 출력을 유지한다."""
     logs = []
