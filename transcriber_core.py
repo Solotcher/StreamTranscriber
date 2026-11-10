@@ -108,6 +108,106 @@ def build_footer(segment_count: int, elapsed_sec: float) -> str:
     return f"# 완료: 세그먼트 {segment_count}개, 소요 {int(elapsed_sec)}초"
 
 
+SRT_EXTENSION = ".srt"
+SMI_EXTENSION = ".smi"
+MIN_SUBTITLE_SEC = 1.0
+DEFAULT_LAST_SUBTITLE_SEC = 3.0
+_SAMI_STYLE = (
+    '<STYLE TYPE="text/css">\n'
+    "<!--\n"
+    "P { margin-left:8pt; margin-right:8pt; font-size:18pt; "
+    "color:#FFFFFF; background-color:#000000; }\n"
+    ".KRCC { Name:한국어; lang:ko-KR; SAMIType:CC; }\n"
+    "-->\n"
+    "</STYLE>"
+)
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    """초를 SRT 시각 HH:MM:SS,mmm(쉼표 밀리초)으로 변환한다."""
+    total_ms = max(int(round(seconds * 1000)), 0)
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def format_srt(rows) -> str:
+    """SRT 본문 — 번호/타임코드/문장 블록(빈 줄 구분)."""
+    blocks = []
+    for number, (start, end, text) in enumerate(rows, start=1):
+        stamp = f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}"
+        blocks.append(f"{number}\n{stamp}\n{text.strip()}\n")
+    return "\n".join(blocks)
+
+
+def format_smi(rows, title: str = "") -> str:
+    """SAMI 본문 — KRCC 스타일 + SYNC(밀리초), 마지막은 빈 SYNC로 종료 표시."""
+    lines = ["<SAMI>", "<HEAD>", f"<TITLE>{title}</TITLE>", _SAMI_STYLE, "</HEAD>", "<BODY>"]
+    for start, _end, text in rows:
+        lines.append(_sami_sync(start, text))
+    if rows:
+        lines.append(_sami_sync(rows[-1][1], "&nbsp;"))
+    lines.extend(["</BODY>", "</SAMI>"])
+    return "\n".join(lines)
+
+
+def _sami_sync(seconds: float, text: str) -> str:
+    """SAMI 동기화 태그 1행 — Start는 밀리초 정수."""
+    return f"<SYNC Start={int(round(seconds * 1000))}><P Class=KRCC>{text}</P></SYNC>"
+
+
+def parse_txt_segments(txt: Path) -> list[tuple[float, str]]:
+    """완성본 TXT에서 (시작초, 문장) 목록을 읽는다 — # 행(헤더/푸터)은 무시."""
+    rows: list[tuple[float, str]] = []
+    for line in txt.read_text(encoding="utf-8").splitlines():
+        match = SEG_RE.match(line)
+        if match:
+            stamp = tuple(int(part) for part in match.groups())
+            rows.append((_stamp_seconds(stamp), line[match.end():].strip()))
+    return rows
+
+
+def infer_ends(rows, video_duration: float | None = None):
+    """시작-only 행에 종료 시각을 부여한다 — 다음 시작, 최소 1초, 마지막은 duration(부적합 시 +3초)."""
+    ended: list[tuple[float, float, str]] = []
+    for index, (start, text) in enumerate(rows):
+        if index + 1 < len(rows):
+            end = max(rows[index + 1][0], start + MIN_SUBTITLE_SEC)
+        else:
+            fallback = start + DEFAULT_LAST_SUBTITLE_SEC
+            usable = video_duration is not None and video_duration > start
+            end = video_duration if usable else fallback
+        ended.append((start, end, text))
+    return ended
+
+
+def write_subtitles(video: Path, rows, formats) -> list[Path]:
+    """자막 파일 기록 — SRT=utf-8, SMI=utf-8-sig(BOM). 실패 시 OSError를 전파한다."""
+    writers = {
+        "srt": (SRT_EXTENSION, "utf-8"),
+        "smi": (SMI_EXTENSION, "utf-8-sig"),
+    }
+    builders = {"srt": lambda: format_srt(rows), "smi": lambda: format_smi(rows, title=video.name)}
+    written: list[Path] = []
+    for fmt in formats:
+        extension, encoding = writers[fmt]
+        target = video.with_suffix(extension)
+        target.write_text(builders[fmt](), encoding=encoding)
+        written.append(target)
+    return written
+
+
+def generate_subtitles_from_txt(txt: Path, video: Path, formats, video_duration: float | None = None) -> list[Path]:
+    """기존 TXT에서 자막을 만든다 — 이미 있는 자막은 건너뜀(수동 편집 보호). 기록한 경로 반환."""
+    extensions = {"srt": SRT_EXTENSION, "smi": SMI_EXTENSION}
+    todo = tuple(fmt for fmt in formats if not video.with_suffix(extensions[fmt]).exists())
+    if not todo:
+        return []
+    rows = infer_ends(parse_txt_segments(txt), video_duration)
+    return write_subtitles(video, rows, todo)
+
+
 def collect_mp4s(folder: Path) -> list[Path]:
     """폴더 안의 mp4 파일을 이름순으로 반환한다 (하위 폴더 비재귀)."""
     if not folder.is_dir():
