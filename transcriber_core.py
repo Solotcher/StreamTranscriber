@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import html
 import re
 import time
 from collections.abc import Callable
@@ -143,9 +144,16 @@ def format_srt(rows) -> str:
 
 def format_smi(rows, title: str = "") -> str:
     """SAMI 본문 — KRCC 스타일 + SYNC(밀리초), 마지막은 빈 SYNC로 종료 표시."""
-    lines = ["<SAMI>", "<HEAD>", f"<TITLE>{title}</TITLE>", _SAMI_STYLE, "</HEAD>", "<BODY>"]
+    lines = [
+        "<SAMI>",
+        "<HEAD>",
+        f"<TITLE>{html.escape(title)}</TITLE>",
+        _SAMI_STYLE,
+        "</HEAD>",
+        "<BODY>",
+    ]
     for start, _end, text in rows:
-        lines.append(_sami_sync(start, text))
+        lines.append(_sami_sync(start, html.escape(text)))
     if rows:
         lines.append(_sami_sync(rows[-1][1], "&nbsp;"))
     lines.extend(["</BODY>", "</SAMI>"])
@@ -205,6 +213,8 @@ def generate_subtitles_from_txt(txt: Path, video: Path, formats, video_duration:
     if not todo:
         return []
     rows = infer_ends(parse_txt_segments(txt), video_duration)
+    if not rows:  # 세그먼트 0개(무음/음악) — 빈 자막 파일을 남기지 않는다
+        return []
     return write_subtitles(video, rows, todo)
 
 

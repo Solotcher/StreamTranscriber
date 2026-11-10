@@ -89,3 +89,22 @@ def test_generate_subtitles_from_txt_all_exist_returns_empty(tmp_path):
     (tmp_path / "v.srt").write_text("x", encoding="utf-8")
     (tmp_path / "v.smi").write_text("x", encoding="utf-8")
     assert generate_subtitles_from_txt(tmp_path / "v.txt", video, ("srt", "smi"), None) == []
+
+
+def test_generate_subtitles_from_txt_zero_segments_writes_nothing(tmp_path):
+    """리뷰 파인딩 1 — 세그먼트 0개(무음/음악) TXT는 빈 자막 파일을 만들지 않는다."""
+    video = tmp_path / "v.mp4"
+    make_txt(tmp_path, ["# 대화 스크립트", "# 원본: v.mp4", "", "# 완료: 세그먼트 0개, 소요 8초"])
+    assert generate_subtitles_from_txt(tmp_path / "v.txt", video, ("srt", "smi"), 100.0) == []
+    assert not (tmp_path / "v.srt").exists()
+    assert not (tmp_path / "v.smi").exists()
+
+
+def test_format_smi_escapes_html_in_text():
+    """리뷰 파인딩 2 — 자막 텍스트의 <, & 는 SAMI 파서가 깨지지 않게 이스케이프한다."""
+    smi = format_smi([(0.0, 2.0, "A&B <테스트>")])
+    body = smi.split("<BODY>", 1)[1]
+    amp_entity = "&" + "amp;"  # 개체를 소스에 직접 쓰지 않는다(전송 채널 디코딩 회피)
+    lt_entity = "&" + "lt;"
+    assert amp_entity in body and lt_entity in body
+    assert "A&B <테스트>" not in body  # 원문 직삽입은 SAMI를 깨뜨린다
