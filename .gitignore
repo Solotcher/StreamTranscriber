@@ -4,5 +4,6 @@ dist/
 __pycache__/
 .superpowers/
 .tmp/
+graphify-out/
 *.spec
 native/
