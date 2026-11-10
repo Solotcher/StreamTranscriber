@@ -100,6 +100,23 @@ def test_generate_subtitles_from_txt_zero_segments_writes_nothing(tmp_path):
     assert not (tmp_path / "v.smi").exists()
 
 
+def test_collect_txts_sorted_nonrecursive_and_filters(tmp_path):
+    from transcriber_core import collect_txts
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "nested.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "v.txt.part").write_text("x", encoding="utf-8")
+    (tmp_path / "v.srt").write_text("x", encoding="utf-8")
+    (tmp_path / "v.smi").write_text("x", encoding="utf-8")
+    (tmp_path / "dir.txt").mkdir()  # 같은 이름 디렉터는 제외
+    assert [p.name for p in collect_txts(tmp_path)] == ["a.txt", "b.txt"]
+    with pytest.raises(FileNotFoundError):
+        collect_txts(tmp_path / "없는폴더")
+
+
 def test_format_smi_escapes_html_in_text():
     """리뷰 파인딩 2 — 자막 텍스트의 <, & 는 SAMI 파서가 깨지지 않게 이스케이프한다."""
     smi = format_smi([(0.0, 2.0, "A&B <테스트>")])

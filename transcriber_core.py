@@ -218,6 +218,13 @@ def generate_subtitles_from_txt(txt: Path, video: Path, formats, video_duration:
     return write_subtitles(video, rows, todo)
 
 
+def collect_txts(folder: Path) -> list[Path]:
+    """폴더 안의 txt 파일을 이름순으로 반환한다 (하위 폴더 비재귀)."""
+    if not folder.is_dir():
+        raise FileNotFoundError(f"대상 폴더가 없습니다: {folder}")
+    return sorted(p for p in folder.glob("*.txt") if p.is_file())
+
+
 def collect_mp4s(folder: Path) -> list[Path]:
     """폴더 안의 mp4 파일을 이름순으로 반환한다 (하위 폴더 비재귀)."""
     if not folder.is_dir():
