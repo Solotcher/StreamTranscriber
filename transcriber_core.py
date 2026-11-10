@@ -328,6 +328,7 @@ class TranscribeOutcome:
     elapsed_sec: float
     duration_sec: float
     cancelled: bool
+    subtitle_rows: tuple[tuple[float, float, str], ...] = ()
 
 
 ProgressCB = Callable[[float, float, int], None]
@@ -339,10 +340,12 @@ def _write_segments(
     total_sec: float,
     on_progress: ProgressCB | None,
     cancel_event: threading.Event | None,
+    subtitle_rows: list[tuple[float, float, str]] | None = None,
 ) -> tuple[int, bool]:
     """세그먼트를 순회 기록한다 — (기록 수, 취소 여부).
 
     빈 텍스트는 건너뛰고, 취소는 세그먼트 경계에서만 확인한다 (완성 계약: 취소 시 footer 미기록).
+    subtitle_rows가 주어지면 기록된 세그먼트의 (시작, 종료, 텍스트)를 수집한다 — 자막 출력용.
     """
     count = 0
     for seg in segments:
@@ -351,6 +354,8 @@ def _write_segments(
         if not seg.text.strip():
             continue
         fh.write(format_segment(seg.start, seg.text) + "\n")
+        if subtitle_rows is not None:
+            subtitle_rows.append((seg.start, seg.end, seg.text.strip()))
         count += 1
         if on_progress is not None:
             on_progress(float(seg.end), total_sec, count)
@@ -378,17 +383,20 @@ def transcribe_video(
         condition_on_previous_text=False,
     )
     total = float(info.duration or 0)
+    subtitle_rows: list[tuple[float, float, str]] = []
     with partial.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(build_header(video.name, config.model_id, config.language, config.compute_type))
         fh.write("\n\n")
-        count, cancelled = _write_segments(fh, segments, total, on_progress, cancel_event)
+        count, cancelled = _write_segments(fh, segments, total, on_progress, cancel_event, subtitle_rows)
         if not cancelled:
             fh.write("\n")
             fh.write(build_footer(count, time.monotonic() - started))
     if cancelled:
         return TranscribeOutcome(count, time.monotonic() - started, total, True)
     partial.replace(transcript_path_for(video))
-    return TranscribeOutcome(count, time.monotonic() - started, total, False)
+    return TranscribeOutcome(
+        count, time.monotonic() - started, total, False, subtitle_rows=tuple(subtitle_rows)
+    )
 
 
 def load_model(config: TranscribeConfig):

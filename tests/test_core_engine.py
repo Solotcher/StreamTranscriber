@@ -62,6 +62,7 @@ def test_happy_path_writes_txt_and_renames(tmp_path):
     assert outcome.cancelled is False
     assert outcome.duration_sec == 10.0
     assert outcome.elapsed_sec >= 0
+    assert outcome.subtitle_rows == ((0.0, 1.0, "안녕"), (1.0, 2.0, "반가워"), (2.0, 3.0, "또 만나"))
 
 
 def test_blank_segments_are_skipped(tmp_path):
@@ -69,6 +70,7 @@ def test_blank_segments_are_skipped(tmp_path):
     model = make_fake_model([seg(0.0, 1.0, "   "), seg(1.0, 2.0, "실제 대사")])
     outcome = transcribe_video(model, video, CONFIG)
     assert outcome.segment_count == 1
+    assert outcome.subtitle_rows == ((1.0, 2.0, "실제 대사"),)  # 빈 세그먼트는 수집 제외
     assert "실제 대사" in transcript_path_for(video).read_text(encoding="utf-8")
 
 
@@ -94,6 +96,7 @@ def test_cancel_mid_stream_keeps_part_and_stops(tmp_path):
     outcome = transcribe_video(model, video, CONFIG, on_progress=on_progress, cancel_event=cancel)
     assert outcome.cancelled is True
     assert outcome.segment_count == 1
+    assert outcome.subtitle_rows == ()  # 취소 시 txt·자막 모두 미생성
     assert seen == [1]
     assert not transcript_path_for(video).exists()
     assert partial_path_for(video).exists()
