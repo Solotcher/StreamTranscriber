@@ -22,6 +22,7 @@ from transcriber_core import (
     TranscribeConfig,
     allow_sleep,
     collect_mp4s,
+    collect_txts,
     format_eta,
     generate_subtitles_from_txt,
     is_complete,
@@ -260,6 +261,10 @@ class TranscriberApp:
         control.pack(fill="x", pady=(6, 0))
         self.start_btn = ttk.Button(control, text="▶ 변환 시작", command=self._on_start)
         self.start_btn.pack(side="left")
+        self.txt_file_btn = ttk.Button(control, text="📝 TXT 변환", command=self._on_convert_txt_files)
+        self.txt_file_btn.pack(side="left", padx=(8, 0))
+        self.txt_folder_btn = ttk.Button(control, text="🗂️ TXT 변환", command=self._on_convert_txt_folder)
+        self.txt_folder_btn.pack(side="left", padx=(6, 0))
         self.log_text = tk.Text(control, height=7, state="disabled", wrap="none")
         self.log_text.pack(side="left", fill="both", expand=True, padx=(10, 0))
 
@@ -393,6 +398,8 @@ class TranscriberApp:
             combo.configure(state="readonly" if enabled else "disabled")
         for check in (self.srt_check, self.smi_check):
             check.configure(state=state)
+        for btn in (self.txt_file_btn, self.txt_folder_btn):
+            btn.configure(state=state)
 
     def _ensure_cpu_model(self, config: TranscribeConfig) -> None:
         """CPU 모델 지연 로드 — 기존 배치 시작 로직을 GPU 폴백 시점에도 재사용하기 위해 분리."""
@@ -560,6 +567,77 @@ class TranscriberApp:
         else:
             self._emit(("log", f"자막 건너뜀(이미 존재): {row.video.name}"))
 
+    def _on_convert_txt_files(self) -> None:
+        """TXT 파일 다중 선택 — 선택한 파일만 자막으로 변환한다."""
+        formats = self._subtitle_formats()
+        if not formats:
+            messagebox.showinfo("알림", "자막 형식(SRT/SMI)을 먼저 선택하세요.")
+            return
+        paths = filedialog.askopenfilenames(
+            title="TXT 파일 선택", filetypes=[("TXT", "*.txt"), ("모든 파일", "*.*")]
+        )
+        self._start_txt_conversion([Path(p) for p in paths], formats)
+
+    def _on_convert_txt_folder(self) -> None:
+        """TXT 폴더 선택 — 폴더 안의 모든 txt를 일괄 변환한다."""
+        formats = self._subtitle_formats()
+        if not formats:
+            messagebox.showinfo("알림", "자막 형식(SRT/SMI)을 먼저 선택하세요.")
+            return
+        folder = filedialog.askdirectory(title="TXT 폴더 선택")
+        if not folder:
+            return
+        try:
+            txts = collect_txts(Path(folder))
+        except FileNotFoundError:
+            messagebox.showerror("오류", f"폴더가 없습니다: {folder}")
+            return
+        if not txts:
+            messagebox.showinfo("알림", "그 폴더에 txt 파일이 없습니다.")
+            return
+        self._start_txt_conversion(txts, formats)
+
+    def _start_txt_conversion(self, txts: list[Path], formats: tuple[str, ...]) -> None:
+        """TXT 자막 변환 기동 — 실행 중이면 로그로 안내하고 중단한다(무음 no-op 금지)."""
+        if self.worker is not None:
+            self._log("다른 작업 진행 중 — 종료 후 다시 시도하세요")
+            return
+        if not txts:
+            return
+        self._set_editing_enabled(False)
+        for btn in (self.start_btn, self.txt_file_btn, self.txt_folder_btn):
+            btn.configure(state="disabled")
+        self.worker = threading.Thread(
+            target=self._run_txt_conversion, args=(txts, formats), daemon=True
+        )
+        self.worker.start()
+
+    def _run_txt_conversion(self, txts: list[Path], formats: tuple[str, ...]) -> None:
+        """TXT 일괄 자막 변환 — 파일별 실패는 집계만 하고 계속 진행한다(워커 스레드)."""
+        written = skipped = failed = 0
+        for txt in txts:
+            try:
+                paths = generate_subtitles_from_txt(txt, txt, formats, None)
+            except OSError as exc:
+                failed += 1
+                self._emit(("log", f"자막 변환 실패: {txt.name} — {exc}"))
+                continue
+            if paths:
+                written += 1
+                self._emit(("log", f"자막 변환: {txt.name} — {', '.join(p.name for p in paths)}"))
+            else:
+                skipped += 1
+                self._emit(("log", f"자막 건너뜀(이미 존재 또는 세그먼트 없음): {txt.name}"))
+        self._emit(("txt_done", written, skipped, failed))
+
+    def _finish_txt_conversion(self, written: int, skipped: int, failed: int) -> None:
+        """TXT 변환 종료 — 잠금 해제 + 요약 로그(전사 배치 상태·진행 막대는 무손대)."""
+        self.worker = None
+        self._set_editing_enabled(True)
+        for btn in (self.start_btn, self.txt_file_btn, self.txt_folder_btn):
+            btn.configure(state="normal")
+        self._log(f"TXT 자막 변환 완료 — 저장 {written} / 건너뜀 {skipped} / 실패 {failed}")
+
     # ---------- 이벤트 폴링(메인 스레드) ----------
 
     def _emit(self, event: tuple) -> None:
@@ -585,6 +663,9 @@ class TranscriberApp:
             self._log(event[1])
         elif kind == "batch_done":
             self._finish_batch()
+        elif kind == "txt_done":
+            _, written, skipped, failed = event
+            self._finish_txt_conversion(written, skipped, failed)
 
     def _set_progress(self, index: int, cur: float, total: float, elapsed: float) -> None:
         """파일별 진행 셀(% + 처리율 외삽 ETA)과 전체 진행 막대를 갱신한다."""
