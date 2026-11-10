@@ -30,6 +30,22 @@ def test_run_txt_conversion_logs_and_finishes(tmp_path):
     assert any(e[0] == "log" and "자막 변환: a.txt" in e[1] for e in events)
 
 
+def test_run_txt_conversion_survives_non_utf8_txt(tmp_path):
+    """리뷰 파인딩 1 — 레거시(CP949 등) TXT도 워커를 죽이지 않고 실패 집계 후 정상 종료한다."""
+    bad = tmp_path / "legacy.txt"
+    bad.write_bytes(b"\xc7\xd1\xb1\xdb")  # CP949 '한글' — UTF-8 디코딩 실패
+    events: list = []
+
+    class FakeApp:
+        _run_txt_conversion = gui_app.TranscriberApp._run_txt_conversion
+        _emit = staticmethod(lambda event: events.append(event))
+
+    app = FakeApp()
+    app._run_txt_conversion([bad], ("srt", "smi"))
+    assert ("txt_done", 0, 0, 1) in events  # 실패 집계 후 정상 종료 — UI 잠금 없음
+    assert any(e[0] == "log" and "자막 변환 실패" in e[1] for e in events)
+
+
 def test_finish_txt_conversion_unlocks_and_summarizes():
     events: list = []
     locks: list = []

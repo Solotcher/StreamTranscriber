@@ -613,22 +613,31 @@ class TranscriberApp:
         self.worker.start()
 
     def _run_txt_conversion(self, txts: list[Path], formats: tuple[str, ...]) -> None:
-        """TXT 일괄 자막 변환 — 파일별 실패는 집계만 하고 계속 진행한다(워커 스레드)."""
+        """TXT 일괄 자막 변환 — 파일별 실패는 집계만 하고 계속 진행한다(워커 스레드).
+
+        어떤 예외가 나도 txt_done은 반드시 발행한다 — 워커 사망 시 UI가 영구 잠긴다
+        (windowed exe는 stderr가 없어 조용히 사라진다 — 드롭 무반응 사고와 동일 패턴).
+        """
         written = skipped = failed = 0
-        for txt in txts:
-            try:
-                paths = generate_subtitles_from_txt(txt, txt, formats, None)
-            except OSError as exc:
-                failed += 1
-                self._emit(("log", f"자막 변환 실패: {txt.name} — {exc}"))
-                continue
-            if paths:
-                written += 1
-                self._emit(("log", f"자막 변환: {txt.name} — {', '.join(p.name for p in paths)}"))
-            else:
-                skipped += 1
-                self._emit(("log", f"자막 건너뜀(이미 존재 또는 세그먼트 없음): {txt.name}"))
-        self._emit(("txt_done", written, skipped, failed))
+        try:
+            for txt in txts:
+                try:
+                    paths = generate_subtitles_from_txt(txt, txt, formats, None)
+                except OSError as exc:
+                    failed += 1
+                    self._emit(("log", f"자막 변환 실패: {txt.name} — {exc}"))
+                    continue
+                if paths:
+                    written += 1
+                    self._emit(("log", f"자막 변환: {txt.name} — {', '.join(p.name for p in paths)}"))
+                else:
+                    skipped += 1
+                    self._emit(("log", f"자막 건너뜀(이미 존재 또는 세그먼트 없음): {txt.name}"))
+        except Exception as exc:  # noqa: BLE001 — 비UTF-8 등 예외가 스레드를 탈출하면 안 된다
+            failed += 1
+            self._emit(("log", f"자막 변환 실패: {type(exc).__name__}: {exc}"))
+        finally:
+            self._emit(("txt_done", written, skipped, failed))
 
     def _finish_txt_conversion(self, written: int, skipped: int, failed: int) -> None:
         """TXT 변환 종료 — 잠금 해제 + 요약 로그(전사 배치 상태·진행 막대는 무손대)."""
