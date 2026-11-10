@@ -19,12 +19,12 @@ SAMPLE_JSON = """
 
 def test_parses_offsets_ms_to_seconds_and_strips_text():
     segs = parse_transcription_json(SAMPLE_JSON)
-    assert segs == [(0.0, "아 추위감으로 어떻게 봤냐고"), (2.2, "어?")]
+    assert segs == [(0.0, 2.2, "아 추위감으로 어떻게 봤냐고"), (2.2, 3.88, "어?")]
 
 
 def test_empty_text_segments_are_skipped():
     segs = parse_transcription_json(SAMPLE_JSON)
-    assert all(text.strip() for _, text in segs)
+    assert all(text.strip() for _, _end, text in segs)
 
 
 def test_gpu_header_keeps_lines_1_2_contract():

@@ -59,6 +59,7 @@ def test_happy_path_writes_same_format_txt(tmp_path, monkeypatch):
     assert "[00:00:01] 반가워" in lines
     assert lines[-1].startswith("# 완료: 세그먼트 2개")
     assert not partial_path_for(video).exists()
+    assert outcome.subtitle_rows == ((0.0, 1.0, "안녕"), (1.0, 2.0, "반가워"))
 
 
 def test_cancel_leaves_part_and_no_txt(tmp_path, monkeypatch):

@@ -397,12 +397,14 @@ def transcribe_video_gpu(
         with partial.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(build_header_gpu(video.name, model_id, language))
             fh.write("\n\n")
-            for start_sec, text in segments:
-                fh.write(format_segment(start_sec, text) + "\n")
+            for _start_sec, _end_sec, text in segments:
+                fh.write(format_segment(_start_sec, text) + "\n")
             fh.write("\n")
             fh.write(build_footer(len(segments), elapsed))
         partial.replace(transcript_path_for(video))
-        return TranscribeOutcome(len(segments), elapsed, duration_sec, False)
+        return TranscribeOutcome(
+            len(segments), elapsed, duration_sec, False, subtitle_rows=tuple(segments)
+        )
     except VulkanCancelledError:
         return _write_cancelled_part(partial, video, model_id, language,
                                      0.0, started)
@@ -468,20 +470,22 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
     return duration_sec
 
 
-def parse_transcription_json(json_text: str) -> list[tuple[float, str]]:
-    """whisper-cli -oj JSON을 (시작초, 텍스트) 리스트로 변환한다 — 빈 텍스트 세그먼트는 건너뛴다.
+def parse_transcription_json(json_text: str) -> list[tuple[float, float, str]]:
+    """whisper-cli -oj JSON을 (시작초, 종료초, 텍스트) 리스트로 변환한다 — 빈 텍스트 세그먼트는 건너뛴다.
 
     offsets.from/to는 밀리초(v1.9.5 cli.cpp의 t0*10 출력 계약). faster-whisper의
-    seg.text strip 처리와 동일하게 앞뒤 공백을 제거한다.
+    seg.text strip 처리와 동일하게 앞뒤 공백을 제거한다. 종료 시각(offsets.to)은
+    자막(SRT/SMI) 출력을 위해 보존한다.
     """
     data = json.loads(json_text)
-    segments: list[tuple[float, str]] = []
+    segments: list[tuple[float, float, str]] = []
     for entry in data.get("transcription", []):
         text = entry.get("text", "").strip()
         if not text:
             continue
         start_sec = entry["offsets"]["from"] / 1000
-        segments.append((start_sec, text))
+        end_sec = entry["offsets"]["to"] / 1000
+        segments.append((start_sec, end_sec, text))
     return segments
 
 
