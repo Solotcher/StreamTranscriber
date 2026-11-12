@@ -56,3 +56,49 @@ def test_app_layout_matches_studio_spec():
         assert app.log_summary_label.cget("text").startswith("로그:")
     finally:
         root.destroy()
+
+
+def _make_app_with_rows():
+    from gui_app import STATUS_DONE_EXISTING, STATUS_PENDING, STATUS_RUNNING
+
+    class FakeApp:
+        rows = [
+            types.SimpleNamespace(status=STATUS_PENDING),
+            types.SimpleNamespace(status=STATUS_RUNNING),
+            types.SimpleNamespace(status=STATUS_DONE_EXISTING),
+        ]
+        card_count_labels = {
+            key: types.SimpleNamespace(configure=lambda **kw: None, cget=lambda k: "")
+            for key in ("pending", "running", "done")
+        }
+        _update_status_cards = gui_app.TranscriberApp._update_status_cards
+
+    return FakeApp()
+
+
+def test_update_status_cards_sets_counts(monkeypatch):
+    import ui_theme
+
+    app = _make_app_with_rows()
+    seen = {}
+
+    def fake_counts(statuses):
+        seen["called"] = True
+        return (1, 1, 1)
+
+    monkeypatch.setattr(ui_theme, "card_counts", fake_counts)
+    app._update_status_cards()
+    assert seen.get("called") is True
+
+
+def test_toggle_theme_reapplies_status_colors():
+    root = gui_app.create_root(prefer_dnd=False)
+    root.withdraw()
+    try:
+        app = gui_app.TranscriberApp(root)
+        before = {tag: app.tree.tag_configure(tag, "foreground") for tag in ("running", "done")}
+        app._on_toggle_theme()
+        after = {tag: app.tree.tag_configure(tag, "foreground") for tag in ("running", "done")}
+        assert before["running"] != after["running"]  # 테마 스왑 → 색 변경
+    finally:
+        root.destroy()

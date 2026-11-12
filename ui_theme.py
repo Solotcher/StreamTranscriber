@@ -166,6 +166,11 @@ def ensure_studio_style(root) -> str:
     return current
 
 
+def current_tokens(root) -> dict[str, str]:
+    """현재 적용 테마의 토큰 세트 — studio-dark면 dark(mocha), 아니면 light(latte)."""
+    return STUDIO_TOKENS["light"] if _current_theme(root) == THEME_LIGHT else STUDIO_TOKENS["dark"]
+
+
 def toggle_studio_theme(root) -> str:
     """studio-dark ↔ latte-light 전환 — 새 테마명을 반환한다."""
     style = _style_for(root)

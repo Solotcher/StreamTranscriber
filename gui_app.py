@@ -295,6 +295,7 @@ class TranscriberApp:
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
+        self._apply_status_colors()
 
     def _build_dock(self) -> None:
         frame = ttk.Frame(self.root, padding=(10, 6))
@@ -383,8 +384,33 @@ class TranscriberApp:
         self._log("대기열 전체 제거")
 
     def _on_toggle_theme(self) -> None:
-        """라이트(latte)/다크(mocha) 전환 — 색 재적용 배선은 Task 5에서 추가."""
+        """라이트(latte)/다크(mocha) 전환 — 행 색·카드 액센트를 즉시 재적용한다."""
         ui_theme.toggle_studio_theme(self.root)
+        self._apply_status_colors()
+
+    def _apply_status_colors(self) -> None:
+        """큐 행 태그색·카드 액센트를 현재 테마 토큰으로 재적용한다 (스펙 §8)."""
+        tokens = ui_theme.current_tokens(self.root)
+        for tag, color in (
+            ("running", tokens["primary"]),
+            ("pending", tokens["muted"]),
+            ("done", tokens["success"]),
+            ("fail", tokens["danger"]),
+            ("cancelled", tokens["dim"]),
+        ):
+            self.tree.tag_configure(tag, foreground=color)
+        for key, color in (
+            ("pending", tokens["warning"]),
+            ("running", tokens["primary"]),
+            ("done", tokens["success"]),
+        ):
+            self.card_count_labels[key].configure(foreground=color)
+
+    def _update_status_cards(self) -> None:
+        """상태 요약 카드 3개를 현재 rows 기준으로 갱신한다 (스펙 §5 카운트 공식)."""
+        pending, running, done = ui_theme.card_counts([row.status for row in self.rows])
+        for key, count in (("pending", pending), ("running", running), ("done", done)):
+            self.card_count_labels[key].configure(text=str(count))
 
     def _add_files(self, videos: list[Path]) -> None:
         """파일을 큐에 등록한다 — 중복 무시, 기존 완성본은 즉시 검증해 상태를 확정한다."""
@@ -421,7 +447,9 @@ class TranscriberApp:
                 "end",
                 iid=str(index),
                 values=(row.video.name, row.status, row.progress_text),
+                tags=(ui_theme.classify_status(row.status),),
             )
+        self._update_status_cards()
 
     def _set_row(self, index: int, column: str, text: str) -> None:
         if column == "progress":
@@ -429,6 +457,7 @@ class TranscriberApp:
         else:
             self.rows[index].status = text
         self.tree.set(str(index), column, text)
+        self._update_status_cards()
 
     # ---------- 실행 ----------
 
@@ -759,13 +788,14 @@ class TranscriberApp:
             self._finish_txt_conversion(written, skipped, failed)
 
     def _set_progress(self, index: int, cur: float, total: float, elapsed: float) -> None:
-        """파일별 진행 셀(% + 처리율 외삽 ETA)과 전체 진행 막대를 갱신한다."""
+        """파일별 진행 셀(% + 처리율 외삽 ETA), 전체 진행 막대, 도크 라벨을 갱신한다."""
         frac = (cur / total) if total > 0 and cur > 0 else 0.0
         eta = (elapsed / cur * (total - cur)) if cur > 0 and total > cur else 0.0
         text = f"{frac * 100:.0f}% · {format_eta(eta)}" if eta >= 1 else f"{frac * 100:.0f}%"
         self.rows[index].progress_text = text
         self.tree.set(str(index), "progress", text)
         self.overall_bar["value"] = self._overall_percent(index, frac)
+        self.dock_label.configure(text=f"전체 {self.overall_bar['value']:.0f}% · 현재 {text}")
 
     def _overall_percent(self, cur_index: int, cur_frac: float) -> float:
         """전체 진행률 — 파일 수 가중(건당 1/N), 현재 파일은 진행 분수만큼 기여."""
@@ -785,6 +815,7 @@ class TranscriberApp:
         done = sum(1 for r in self.rows if r.status == STATUS_DONE_OK)
         fails = sum(1 for r in self.rows if r.status.startswith("검증 FAIL"))
         self.overall_bar["value"] = 100.0 if fails == 0 and done else self.overall_bar["value"]
+        self.dock_label.configure(text=f"배치 종료 — 완료 {done} / 검증 FAIL {fails}")
         self._log(f"배치 종료 — 완료 {done} / 검증 FAIL {fails} / 전체 {len(self.rows)}")
 
     def _on_drop(self, drop_data: str) -> None:
