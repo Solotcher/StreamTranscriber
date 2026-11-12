@@ -203,8 +203,8 @@ class TranscriberApp:
         self.active_model_id: str | None = None
         self.gpu_disabled = False
         root.title("방송 스크립트 변환기")
-        root.geometry("840x580")
-        root.minsize(720, 480)
+        root.geometry("900x640")
+        root.minsize(800, 560)
         self._build_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         if not register_drop_target(self.root, self._on_drop):
@@ -214,49 +214,80 @@ class TranscriberApp:
     # ---------- 위젯 구성 ----------
 
     def _build_widgets(self) -> None:
-        self._build_topbar()
-        self._build_tree()
-        self._build_bottom()
+        """안3 스튜디오 레이아웃 — 헤더/상태 카드/툴바 2행/큐/도크/접이식 로그."""
+        self._build_header()
+        self._build_status_cards()
+        self._build_toolbar()
+        self._build_queue()
+        self._build_dock()
+        self._build_log()
 
-    def _build_topbar(self) -> None:
-        bar = ttk.Frame(self.root, padding=6)
-        bar.pack(fill="x")
-        self.add_files_btn = ttk.Button(bar, text="📁 파일 추가", command=self._on_add_files)
+    def _build_header(self) -> None:
+        header = ttk.Frame(self.root, padding=(10, 8))
+        header.pack(fill="x")
+        ttk.Label(header, text="방송 스크립트 변환기", font=("", 13, "bold")).pack(side="left")
+        self.theme_btn = ttk.Button(header, text="테마 ▾", width=8, command=self._on_toggle_theme)
+        self.theme_btn.pack(side="right")
+
+    def _build_status_cards(self) -> None:
+        cards = ttk.Frame(self.root, padding=(10, 0))
+        cards.pack(fill="x")
+        self.card_count_labels = {}
+        for key, label in (("pending", "대기"), ("running", "변환중"), ("done", "완료 · OK")):
+            card = ttk.Frame(cards, padding=8)
+            card.pack(side="left", fill="x", expand=True, padx=(0, 8))
+            ttk.Label(card, text=label).pack(anchor="w")
+            count = ttk.Label(card, text="0", font=("", 13, "bold"))
+            count.pack(anchor="w")
+            self.card_count_labels[key] = count
+
+    def _build_toolbar(self) -> None:
+        row1 = ttk.Frame(self.root, padding=(10, 6))
+        row1.pack(fill="x")
+        self.add_files_btn = ttk.Button(row1, text="📁 파일 추가", command=self._on_add_files)
         self.add_files_btn.pack(side="left")
-        self.add_folder_btn = ttk.Button(bar, text="📂 폴더 추가", command=self._on_add_folder)
+        self.add_folder_btn = ttk.Button(row1, text="📂 폴더 추가", command=self._on_add_folder)
         self.add_folder_btn.pack(side="left", padx=(6, 0))
-        self.remove_btn = ttk.Button(bar, text="선택 제거", command=self._on_remove_selected)
-        self.remove_btn.pack(side="left", padx=(6, 0))
-        ttk.Label(bar, text="모델:").pack(side="left", padx=(18, 4))
+        self.txt_file_btn = ttk.Button(row1, text="📝 TXT 파일", command=self._on_convert_txt_files)
+        self.txt_file_btn.pack(side="left", padx=(14, 0))
+        self.txt_folder_btn = ttk.Button(row1, text="🗂️ TXT 폴더", command=self._on_convert_txt_folder)
+        self.txt_folder_btn.pack(side="left", padx=(6, 0))
+        ttk.Label(row1, text="모델:").pack(side="left", padx=(18, 4))
         self.model_combo = ttk.Combobox(
-            bar, values=[display for display, _ in MODEL_CHOICES], state="readonly", width=18
+            row1, values=[display for display, _ in MODEL_CHOICES], state="readonly", width=16
         )
         self.model_combo.current(0)
         self.model_combo.pack(side="left")
-        ttk.Label(bar, text="장치:").pack(side="left", padx=(12, 4))
+        ttk.Label(row1, text="장치:").pack(side="left", padx=(12, 4))
         self.device_combo = ttk.Combobox(
-            bar, values=[display for display, _ in DEVICE_CHOICES], state="readonly", width=12
+            row1, values=[display for display, _ in DEVICE_CHOICES], state="readonly", width=12
         )
         self.device_combo.current(0)
         self.device_combo.pack(side="left")
-        ttk.Label(bar, text="자막:").pack(side="left", padx=(12, 4))
-        self.srt_var = tk.BooleanVar(value=False)
-        self.srt_check = ttk.Checkbutton(bar, text="SRT", variable=self.srt_var)
-        self.srt_check.pack(side="left")
-        self.smi_var = tk.BooleanVar(value=False)
-        self.smi_check = ttk.Checkbutton(bar, text="SMI", variable=self.smi_var)
-        self.smi_check.pack(side="left", padx=(6, 0))
 
-    def _build_tree(self) -> None:
-        frame = ttk.Frame(self.root, padding=(6, 0))
+        row2 = ttk.Frame(self.root, padding=(10, 0))
+        row2.pack(fill="x")
+        ttk.Label(row2, text="자막:").pack(side="left")
+        self.srt_var = tk.BooleanVar(value=False)
+        self.srt_check = ttk.Checkbutton(row2, text="SRT", variable=self.srt_var)
+        self.srt_check.pack(side="left", padx=(6, 0))
+        self.smi_var = tk.BooleanVar(value=False)
+        self.smi_check = ttk.Checkbutton(row2, text="SMI", variable=self.smi_var)
+        self.smi_check.pack(side="left", padx=(6, 0))
+        self.hint_label = ttk.Label(
+            row2, text="드래그 앤 드롭 지원 · 모델 캐시: large-v3 · small"
+        )
+        self.hint_label.pack(side="right")
+
+    def _build_queue(self) -> None:
+        frame = ttk.Frame(self.root, padding=(10, 8))
         frame.pack(fill="both", expand=True)
-        columns = ("name", "length", "status", "progress")
-        self.tree = ttk.Treeview(frame, columns=columns, show="headings", height=9)
+        columns = ("name", "status", "progress")
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings", height=10)
         for key, text, width in (
-            ("name", "파일명", 330),
-            ("length", "길이", 100),
+            ("name", "파일명", 420),
             ("status", "상태", 200),
-            ("progress", "진행", 130),
+            ("progress", "진행률", 170),
         ):
             self.tree.heading(key, text=text)
             self.tree.column(key, width=width, anchor="w")
@@ -265,21 +296,43 @@ class TranscriberApp:
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
 
-    def _build_bottom(self) -> None:
-        frame = ttk.Frame(self.root, padding=6)
+    def _build_dock(self) -> None:
+        frame = ttk.Frame(self.root, padding=(10, 6))
         frame.pack(fill="x")
         self.overall_bar = ttk.Progressbar(frame, maximum=100.0)
         self.overall_bar.pack(fill="x")
+        self.dock_label = ttk.Label(frame, text="")
+        self.dock_label.pack(anchor="w", pady=(4, 0))
         control = ttk.Frame(frame)
-        control.pack(fill="x", pady=(6, 0))
+        control.pack(fill="x", pady=(4, 0))
         self.start_btn = ttk.Button(control, text="▶ 변환 시작", command=self._on_start)
         self.start_btn.pack(side="left")
-        self.txt_file_btn = ttk.Button(control, text="📝 TXT 변환", command=self._on_convert_txt_files)
-        self.txt_file_btn.pack(side="left", padx=(8, 0))
-        self.txt_folder_btn = ttk.Button(control, text="🗂️ TXT 변환", command=self._on_convert_txt_folder)
-        self.txt_folder_btn.pack(side="left", padx=(6, 0))
-        self.log_text = tk.Text(control, height=7, state="disabled", wrap="none")
-        self.log_text.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        self.remove_btn = ttk.Button(control, text="선택 제거", command=self._on_remove_selected)
+        self.remove_btn.pack(side="right")
+        self.clear_btn = ttk.Button(control, text="전체 삭제", command=self._on_clear_all)
+        self.clear_btn.pack(side="right", padx=(0, 6))
+
+    def _build_log(self) -> None:
+        wrapper = ttk.Frame(self.root, padding=(10, 0))
+        wrapper.pack(fill="x")
+        self._last_log_line = ""
+        self._log_expanded = False
+        self.log_summary_label = ttk.Label(wrapper, text="로그: (펼치기 ▾)", cursor="hand2")
+        self.log_summary_label.pack(fill="x")
+        self.log_summary_label.bind("<Button-1>", lambda event: self._toggle_log())
+        self.log_frame = ttk.Frame(wrapper, padding=(0, 4))
+        self.log_text = tk.Text(self.log_frame, height=6, state="disabled", wrap="none")
+        self.log_text.pack(fill="both", expand=True)
+
+    def _toggle_log(self) -> None:
+        """로그 영역 접기/펼치기 — 접힌 상태에선 마지막 줄만 요약 표시."""
+        self._log_expanded = not self._log_expanded
+        if self._log_expanded:
+            self.log_frame.pack(fill="both", expand=True)
+            self.log_summary_label.configure(text=f"로그: {self._last_log_line} (접기 ▴)")
+        else:
+            self.log_frame.pack_forget()
+            self.log_summary_label.configure(text=f"로그: {self._last_log_line} (펼치기 ▾)")
 
     # ---------- 파일 추가 ----------
 
@@ -311,6 +364,27 @@ class TranscriberApp:
         self.rows = [row for i, row in enumerate(self.rows) if str(i) not in selected]
         self.failed_stems &= {row.video.stem for row in self.rows}
         self._refresh_tree()
+
+    def _on_clear_all(self) -> None:
+        """대기열 전체 제거 — 산출 파일(TXT/자막)은 절대 건드리지 않는다(스펙 §7)."""
+        if self.worker is not None:
+            self._log("다른 작업 진행 중 — 종료 후 다시 시도하세요")
+            return
+        if not self.rows:
+            return
+        if not messagebox.askyesno(
+            "전체 삭제",
+            "대기열의 모든 파일을 제거할까요?\n(변환된 TXT/자막 파일은 삭제되지 않습니다)",
+        ):
+            return
+        self.rows = []
+        self.failed_stems = set()
+        self._refresh_tree()
+        self._log("대기열 전체 제거")
+
+    def _on_toggle_theme(self) -> None:
+        """라이트(latte)/다크(mocha) 전환 — 색 재적용 배선은 Task 5에서 추가."""
+        ui_theme.toggle_studio_theme(self.root)
 
     def _add_files(self, videos: list[Path]) -> None:
         """파일을 큐에 등록한다 — 중복 무시, 기존 완성본은 즉시 검증해 상태를 확정한다."""
@@ -346,12 +420,7 @@ class TranscriberApp:
                 "",
                 "end",
                 iid=str(index),
-                values=(
-                    row.video.name,
-                    format_duration_display(row.duration),
-                    row.status,
-                    row.progress_text,
-                ),
+                values=(row.video.name, row.status, row.progress_text),
             )
 
     def _set_row(self, index: int, column: str, text: str) -> None:
@@ -405,7 +474,7 @@ class TranscriberApp:
 
     def _set_editing_enabled(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
-        for btn in (self.add_files_btn, self.add_folder_btn, self.remove_btn):
+        for btn in (self.add_files_btn, self.add_folder_btn, self.remove_btn, self.clear_btn):
             btn.configure(state=state)
         for combo in (self.model_combo, self.device_combo):
             combo.configure(state="readonly" if enabled else "disabled")
@@ -740,6 +809,9 @@ class TranscriberApp:
 
     def _log(self, message: str) -> None:
         append_app_log(message)
+        self._last_log_line = message
+        state_text = "접기 ▴" if self._log_expanded else "펼치기 ▾"
+        self.log_summary_label.configure(text=f"로그: {message} ({state_text})")
         self.log_text.configure(state="normal")
         self.log_text.insert("end", message + "\n")
         self.log_text.see("end")
