@@ -14,6 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import ttkbootstrap
+
+import ui_theme
 from transcriber_core import (
     MODEL_CHOICES,
     PLAN_RETRANSCRIBE,
@@ -73,20 +76,30 @@ def install_callback_exception_logging(root) -> None:
 
 
 def create_root(prefer_dnd: bool = True):
-    """앱 루트 창 생성 — tkinterdnd2 사용 가능 시 DnD 지원 루트, 아니면 기본 tk.Tk() 폴백."""
+    """앱 루트 창 생성 — ttkbootstrap studio 테마 + tkinterdnd2 사용 가능 시 DnD 지원.
+
+    폴백 계약은 v1과 동일: DnD 초기화 실패 시 드래그만 비활성(tk._dnd_enabled=False)
+    하고 앱은 정상 기동한다. 테마 적용은 ui_theme.ensure_studio_style 단일 경로.
+    """
+    root = None
     if prefer_dnd:
         try:
             from tkinterdnd2 import TkinterDnD
 
-            root = TkinterDnD.Tk()
+            class StudioRoot(TkinterDnD.DnDWrapper, ttkbootstrap.App):
+                """ttkbootstrap App 루트에 tkdnd DnD 믹스인을 얹은 창."""
+
+            root = StudioRoot()
+            root.TkdndVersion = TkinterDnD._require(root)  # 믹스인만으론 tkdnd 패키지 미로드
             root._dnd_enabled = True
-            install_callback_exception_logging(root)
-            return root
         except Exception as exc:  # noqa: BLE001 — TclError·임포트 부재 모두 폴백 대상(스펙 §설계)
             append_app_log(f"tkinterdnd2 초기화 실패 — 드래그 추가 비활성 상태로 폴백: {type(exc).__name__}: {exc}")
-    root = tk.Tk()
-    root._dnd_enabled = False
+            root = None
+    if root is None:
+        root = ttkbootstrap.App()
+        root._dnd_enabled = False
     install_callback_exception_logging(root)
+    ui_theme.ensure_studio_style(root)
     return root
 
 

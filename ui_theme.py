@@ -91,53 +91,62 @@ _families_registered = False
 def _style_for(root):
     """현재 루트에 바인딩된 ttkbootstrap Style을 반환한다.
 
-    Ruling: 2.x Style은 `master` 인자가 없는 프로세스 싱글턴이라 첫 루트에
-    바인딩된다(엔진 원문 L62-66·L145). 테스트처럼 루트가 교체되면 싱글턴이
-    죽은 인터프리터를 가리키므로, master가 다르면 리셋하고 패밀리를 재등록한다
-    (Theme.register는 Style 인스턴스별 `_theme_definitions`에 기록됨).
-    잘못되면: 다중 루트를 동시에 쓰는 시나리오에서 마지막 루트 기준으로 동작.
+    Ruling: 2.x Style은 프로세스 싱글턴이지만 루트 파괴 시 None으로 초기화된다
+    (실측: destroy 후 get_instance() → None). 루트가 교체되면 죽은 인터프리터
+    참조를 막기 위해 리셋한다. 잘못되면: 다중 루트를 동시에 쓰는 시나리오에서
+    마지막 루트 기준으로 동작.
     """
     import ttkbootstrap as ttkb
 
-    global _families_registered
     instance = ttkb.Style.get_instance()
     if instance is not None and getattr(instance, "master", None) is not root:
         ttkb.Style.instance = None
-        _families_registered = False
     style = ttkb.Style()
-    _register_families()
+    _register_families(style)
     return style
 
 
-def _register_families() -> None:
-    global _families_registered
-    if _families_registered:
-        return
+def _register_families(style) -> None:
+    """studio/latte 패밀리를 Style 인스턴스에 등록한다 (멱등).
+
+    Ruling: 테마 정의는 Style 인스턴스별로 저장되고 싱글턴은 루트 수명을 따르므로,
+    전역 플래그 대신 "현재 인스턴스에 두 테마가 존재하는가"로 검사한다.
+    `Theme.register()`의 defer 큐잉을 우회해 업스트림 `Theme._register`와 동일한
+    동기 경로(`to_definitions()` + `register_theme()`)를 쓴다. 잘못되면:
+    테마 정의 누락 시 "not a valid theme" — 이 함수가 유일 등록점.
+    """
     import ttkbootstrap as ttkb
 
+    existing = set(style.theme_names())
+    if {THEME_DARK, THEME_LIGHT} <= existing:
+        return
     d = STUDIO_TOKENS["dark"]
     l = STUDIO_TOKENS["light"]
-    ttkb.Theme(
-        name="studio",
-        primary=d["primary"],
-        success=d["success"],
-        info=d["primary"],
-        warning=d["warning"],
-        danger=d["danger"],
-        light=dict(background=l["bg"], foreground=l["fg"]),
-        dark=dict(background=d["bg"], foreground=d["fg"]),
-    ).register()
-    ttkb.Theme(
-        name="latte",
-        primary=l["primary"],
-        success=l["success"],
-        info=l["primary"],
-        warning=l["warning"],
-        danger=l["danger"],
-        light=dict(background=l["bg"], foreground=l["fg"]),
-        dark=dict(background=l["bg"], foreground=l["fg"]),
-    ).register()
-    _families_registered = True
+    families = (
+        ttkb.Theme(
+            name="studio",
+            primary=d["primary"],
+            success=d["success"],
+            info=d["primary"],
+            warning=d["warning"],
+            danger=d["danger"],
+            light=dict(background=l["bg"], foreground=l["fg"]),
+            dark=dict(background=d["bg"], foreground=d["fg"]),
+        ),
+        ttkb.Theme(
+            name="latte",
+            primary=l["primary"],
+            success=l["success"],
+            info=l["primary"],
+            warning=l["warning"],
+            danger=l["danger"],
+            light=dict(background=l["bg"], foreground=l["fg"]),
+            dark=dict(background=l["bg"], foreground=l["fg"]),
+        ),
+    )
+    for family in families:
+        for definition in family.to_definitions():
+            style.register_theme(definition)
 
 
 def _current_theme(root) -> str:

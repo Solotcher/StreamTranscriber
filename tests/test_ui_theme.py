@@ -1,6 +1,7 @@
 """ui_theme 계약 — 스펙 §7 토큰, 상태 분류, 카드 카운트(기존 포함)."""
 
 import ui_theme
+import gui_app
 from gui_app import (
     STATUS_CANCELLED,
     STATUS_DONE_EXISTING,
@@ -64,5 +65,42 @@ def test_ensure_studio_style_is_idempotent():
     try:
         first = ui_theme.ensure_studio_style(root)
         assert ui_theme.ensure_studio_style(root) == first
+    finally:
+        root.destroy()
+
+
+def test_create_root_uses_studio_theme_and_dnd(monkeypatch):
+    logs = []
+    monkeypatch.setattr(gui_app, "append_app_log", lambda m: logs.append(m))
+    root = gui_app.create_root()
+    root.withdraw()
+    try:
+        assert getattr(root, "_dnd_enabled") is True
+        assert callable(getattr(root, "dnd_bind", None))
+        current = root.tk.call("ttk::style", "theme", "use")
+        assert current in (ui_theme.THEME_DARK, ui_theme.THEME_LIGHT)
+    finally:
+        root.destroy()
+
+
+def test_create_root_fallback_without_dnd(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name == "tkinterdnd2":
+            raise ImportError("blocked for test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked)
+    logs = []
+    monkeypatch.setattr(gui_app, "append_app_log", lambda m: logs.append(m))
+    root = gui_app.create_root()
+    root.withdraw()
+    try:
+        assert getattr(root, "_dnd_enabled") is False
+        current = root.tk.call("ttk::style", "theme", "use")
+        assert current in (ui_theme.THEME_DARK, ui_theme.THEME_LIGHT)
     finally:
         root.destroy()
