@@ -4,6 +4,7 @@ MP4 방송 녹화를 faster-whisper(large-v3)로 한글 타임스탬프 대화 �
 
 - 설계: `docs/superpowers/specs/2026-11-05-gui-transcriber-design.md`
 - 구현 계획: `docs/superpowers/plans/2026-11-05-gui-transcriber.md`
+- UI 리디자인(안3 스튜디오): `docs/superpowers/specs/2026-11-12-gui-redesign-design.md` / 계획 `docs/superpowers/plans/2026-11-12-gui-redesign.md`
 
 ## 사용법
 
@@ -11,10 +12,18 @@ MP4 방송 녹화를 faster-whisper(large-v3)로 한글 타임스탬프 대화 �
 2. **📁 파일 추가** 또는 **📂 폴더 추가**로 MP4를 목록에 등록 (폴더는 그 안의 mp4 전부) — **영상이나 폴더를 창으로 끌어다 놓아도 추가됩니다**
 3. 모델 선택 — 기본 `large-v3 (고품질)`, 빠른 초안은 `small (빠름)`
 4. **자막: SRT / SMI** 체크박스를 켜면 변환 완료 시 같은 폴더에 `{영상이름}.srt` / `{영상이름}.smi` 자막을 함께 저장합니다. 이미 완료된 영상을 넣고 시작하면 기존 TXT에서 자막만 생성(이미 자막이 있으면 건너뜀). 둘 다 끄면 TXT만 저장(기본)
-   - **📝 TXT 변환 / 🗂️ TXT 변환** 버튼으로 영상 없이 남은 TXT도 자막으로 변환할 수 있습니다(파일 선택 / 폴더 일괄 — 이미 자막이 있으면 건너뜀)
+   - **📝 TXT 파일 / 🗂️ TXT 폴더** 버튼으로 영상 없이 남은 TXT도 자막으로 변환할 수 있습니다(파일 선택 / 폴더 일괄 — 이미 자막이 있으면 건너뜀)
 5. 장치 선택 — 기본 `자동(기본)`: GPU 있으면 Vulkan으로, 없으면 CPU로 변환. `GPU(Vulkan)`은 강제, `CPU`는 CPU 고정
 6. **▶ 변환 시작** — 파일마다 진행률·남은 시간이 표시되고, 끝난 파일부터 같은 폴더에 `{영상이름}.txt`로 저장
 7. 완료된 파일은 자동으로 무결성 검증돼 상태에 **검증 OK / FAIL**이 표시됨
+
+## UI — 스튜디오 테마
+
+- 상단 **상태 카드(대기 / 변환중 / 완료 · OK)**가 실시간으로 집계됩니다. 검증 FAIL·실패·취소는 목록 행 색으로 확인하세요.
+- 우측 상단 **테마 ▾** 버튼으로 라이트(latte)/다크(mocha)를 즉시 전환합니다 (선택은 저장되지 않으며 실행 시 다크로 시작).
+- 하단 도크: 전체 진행률 + **선택 제거**(목록에서 파일 1개 제거) / **전체 삭제**(대기열만 비움 — 변환된 TXT/자막 파일은 삭제되지 않음, 확인 창 표시).
+- 로그 영역은 접혀 있고 마지막 줄만 표시됩니다 — 클릭하면 펼쳐집니다.
+- 창 전체 드래그 앤 드롭 지원 (mp4 / 폴더).
 
 ## GPU 가속 (whisper.cpp Vulkan)
 
@@ -56,7 +65,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 - **사전 준비 (GPU 바이너리)**: `native\whisper-vulkan-x64\`에 whisper.cpp v1.9.5 Vulkan 빌드 산출물
   (whisper-cli.exe, whisper.dll, ggml.dll, ggml-base.dll, ggml-cpu.dll, ggml-vulkan.dll)이 있어야 합니다.
   빌드 방법: `docs/superpowers/plans/2026-11-08-gpu-vulkan.md` Task 1 참조.
-- 고정 의존성: `faster-whisper==1.2.1`, `av==15.1.0` (PyAV 16+는 faster-whisper 1.2.1과 비호환 — 올리지 말 것)
+- 고정 의존성: `faster-whisper==1.2.1`, `av==15.1.0` (PyAV 16+는 faster-whisper 1.2.1과 비호환 — 올리지 말 것), `ttkbootstrap==2.2.7` (스튜디오 테마 UI)
 - 재현성: 빌드 시 `requirements-lock.txt`가 갱신됩니다.
 
 ## 개발

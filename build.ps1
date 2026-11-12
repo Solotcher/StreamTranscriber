@@ -37,6 +37,7 @@ foreach ($f in $GpuFiles) {
     --collect-all av `
     --collect-all onnxruntime `
     --collect-all tkinterdnd2 `
+    --collect-all ttkbootstrap `
     @GpuArgs `
     (Join-Path $Root "gui_app.py")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed: $LASTEXITCODE" }

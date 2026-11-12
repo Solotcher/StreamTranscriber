@@ -19,6 +19,7 @@ numpy==2.5.4
 onnxruntime==1.31.1
 packaging==26.3
 pefile==2024.8.26
+pillow==13.0.0
 pluggy==1.7.0
 protobuf==7.36.2
 Pygments==2.21.0
@@ -32,4 +33,5 @@ tkinterdnd2==0.7.0
 tokenizers==0.23.3
 tqdm==4.70.1
 truststore==0.10.5
+ttkbootstrap==2.2.7
 typing_extensions==4.16.0
