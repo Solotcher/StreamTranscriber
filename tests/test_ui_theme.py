@@ -39,3 +39,30 @@ def test_card_counts_includes_existing_done():
         "검증 FAIL — x",
     ]
     assert ui_theme.card_counts(statuses) == (1, 1, 2)
+
+
+def test_ensure_and_toggle_studio_theme():
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        current = ui_theme.ensure_studio_style(root)
+        assert current == ui_theme.THEME_DARK
+        after = ui_theme.toggle_studio_theme(root)
+        assert after == ui_theme.THEME_LIGHT
+        assert ui_theme.toggle_studio_theme(root) == ui_theme.THEME_DARK
+    finally:
+        root.destroy()
+
+
+def test_ensure_studio_style_is_idempotent():
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        first = ui_theme.ensure_studio_style(root)
+        assert ui_theme.ensure_studio_style(root) == first
+    finally:
+        root.destroy()

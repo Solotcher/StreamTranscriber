@@ -72,3 +72,94 @@ def card_counts(statuses: list[str]) -> tuple[int, int, int]:
     running = sum(1 for s in statuses if s.startswith("변환 중"))
     done_ok = sum(1 for s in statuses if s in ("완료(기존)", "완료 + 검증 OK"))
     return (pending, running, done_ok)
+
+
+# ---------- ttkbootstrap 테마 등록/전환 (Task 2) ----------
+#
+# Ruling(계획 대비 편차): ttkbootstrap Theme API는 앵커(primary 등)를 한 패밀리의
+# 라이트/다크 모드가 공유하고 배경/전경만 모드별로 받는다(공식 문서 원문).
+# mocha와 latte는 앵커 자체가 다르므로 패밀리 2개를 등록한다:
+#   - family "studio" → studio-dark 사용 (mocha 앵커 + mocha 표면)
+#   - family "latte"  → latte-light 사용 (latte 앵커 + latte 표면)
+# 전환은 Style.theme_use로 교차 패밀리 전환 — 루트 클래스 무관(계획의
+# "App.toggle_theme 우선"보다 보편적). 잘못되면: 테마명이 관례와 달라질 뿐
+# 동작은 동일.
+
+_families_registered = False
+
+
+def _style_for(root):
+    """현재 루트에 바인딩된 ttkbootstrap Style을 반환한다.
+
+    Ruling: 2.x Style은 `master` 인자가 없는 프로세스 싱글턴이라 첫 루트에
+    바인딩된다(엔진 원문 L62-66·L145). 테스트처럼 루트가 교체되면 싱글턴이
+    죽은 인터프리터를 가리키므로, master가 다르면 리셋하고 패밀리를 재등록한다
+    (Theme.register는 Style 인스턴스별 `_theme_definitions`에 기록됨).
+    잘못되면: 다중 루트를 동시에 쓰는 시나리오에서 마지막 루트 기준으로 동작.
+    """
+    import ttkbootstrap as ttkb
+
+    global _families_registered
+    instance = ttkb.Style.get_instance()
+    if instance is not None and getattr(instance, "master", None) is not root:
+        ttkb.Style.instance = None
+        _families_registered = False
+    style = ttkb.Style()
+    _register_families()
+    return style
+
+
+def _register_families() -> None:
+    global _families_registered
+    if _families_registered:
+        return
+    import ttkbootstrap as ttkb
+
+    d = STUDIO_TOKENS["dark"]
+    l = STUDIO_TOKENS["light"]
+    ttkb.Theme(
+        name="studio",
+        primary=d["primary"],
+        success=d["success"],
+        info=d["primary"],
+        warning=d["warning"],
+        danger=d["danger"],
+        light=dict(background=l["bg"], foreground=l["fg"]),
+        dark=dict(background=d["bg"], foreground=d["fg"]),
+    ).register()
+    ttkb.Theme(
+        name="latte",
+        primary=l["primary"],
+        success=l["success"],
+        info=l["primary"],
+        warning=l["warning"],
+        danger=l["danger"],
+        light=dict(background=l["bg"], foreground=l["fg"]),
+        dark=dict(background=l["bg"], foreground=l["fg"]),
+    ).register()
+    _families_registered = True
+
+
+def _current_theme(root) -> str:
+    return str(root.tk.call("ttk::style", "theme", "use"))
+
+
+def ensure_studio_style(root) -> str:
+    """루트에 studio 테마를 보장한다 — 미등록 시 등록, 비-studio 테마면 dark 적용.
+
+    임의 루트 클래스(plain tk.Tk·TkinterDnD.Tk 포함)에서도 작동한다.
+    """
+    style = _style_for(root)
+    current = _current_theme(root)
+    if current not in (THEME_DARK, THEME_LIGHT):
+        style.theme_use(THEME_DARK)
+        current = THEME_DARK
+    return current
+
+
+def toggle_studio_theme(root) -> str:
+    """studio-dark ↔ latte-light 전환 — 새 테마명을 반환한다."""
+    style = _style_for(root)
+    new = THEME_LIGHT if _current_theme(root) == THEME_DARK else THEME_DARK
+    style.theme_use(new)
+    return new
