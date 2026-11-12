@@ -7,7 +7,7 @@ ttkbootstrap 관련 임포트는 Tk 루트가 필요한 함수 내부로 한정�
 from __future__ import annotations
 
 THEME_DARK = "studio-dark"
-THEME_LIGHT = "studio-light"
+THEME_LIGHT = "latte-light"  # family "latte"의 light 변형 — latte 앵커(§7 라이트 열)
 
 # 스펙 §7 토큰 표 — dark(mocha) / light(latte)
 STUDIO_TOKENS: dict[str, dict[str, str]] = {

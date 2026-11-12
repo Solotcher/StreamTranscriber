@@ -221,6 +221,7 @@ class TranscriberApp:
         self._build_queue()
         self._build_dock()
         self._build_log()
+        self._apply_status_colors()  # 위젯 전부 준비된 뒤 토큰색 적용(로그 Text 포함)
 
     def _build_header(self) -> None:
         header = ttk.Frame(self.root, padding=(10, 8))
@@ -295,7 +296,6 @@ class TranscriberApp:
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self._apply_status_colors()
 
     def _build_dock(self) -> None:
         frame = ttk.Frame(self.root, padding=(10, 6))
@@ -405,6 +405,12 @@ class TranscriberApp:
             ("done", tokens["success"]),
         ):
             self.card_count_labels[key].configure(foreground=color)
+        # 로그 tk.Text는 ttk 스타일 밖 — 토큰색 직접 적용(리뷰 I2)
+        self.log_text.configure(
+            background=tokens["surface"],
+            foreground=tokens["fg"],
+            insertbackground=tokens["fg"],
+        )
 
     def _update_status_cards(self) -> None:
         """상태 요약 카드 3개를 현재 rows 기준으로 갱신한다 (스펙 §5 카운트 공식)."""
@@ -457,6 +463,8 @@ class TranscriberApp:
         else:
             self.rows[index].status = text
         self.tree.set(str(index), column, text)
+        if column == "status":
+            self.tree.item(str(index), tags=(ui_theme.classify_status(text),))
         self._update_status_cards()
 
     # ---------- 실행 ----------

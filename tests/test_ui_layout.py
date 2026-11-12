@@ -3,6 +3,7 @@
 import types
 
 import gui_app
+import ui_theme
 
 
 def test_clear_all_refused_while_running():
@@ -100,5 +101,43 @@ def test_toggle_theme_reapplies_status_colors():
         app._on_toggle_theme()
         after = {tag: app.tree.tag_configure(tag, "foreground") for tag in ("running", "done")}
         assert before["running"] != after["running"]  # 테마 스왑 → 색 변경
+    finally:
+        root.destroy()
+
+
+def test_set_row_updates_row_tag():
+    """리뷰 C1 — 상태 변경 시 행 태그(색)도 갱신되어야 한다(배치 중 유일한 갱신 경로)."""
+    root = gui_app.create_root(prefer_dnd=False)
+    root.withdraw()
+    try:
+        app = gui_app.TranscriberApp(root)
+        app.rows = [gui_app.FileRow(video=__import__("pathlib").Path("x.mp4"), duration=None)]
+        app._refresh_tree()
+        assert app.tree.item("0", "tags") == ("pending",)
+        app._set_row(0, "status", gui_app.STATUS_RUNNING)
+        assert app.tree.item("0", "tags") == ("running",)
+        app._set_row(0, "status", gui_app.STATUS_DONE_OK)
+        assert app.tree.item("0", "tags") == ("done",)
+    finally:
+        root.destroy()
+
+
+def test_light_theme_resolves_latte_family():
+    """리뷰 I1 — 라이트는 latte 패밀리(latte 앵커)여야 한다. studio-light는 모카 앵커+라테 표면."""
+    assert ui_theme.THEME_LIGHT == "latte-light"
+
+
+def test_log_text_uses_theme_tokens():
+    """리뷰 I2 — 로그 tk.Text는 토큰색을 쓴다(기본 SystemWindow=흰색 박스 방지)."""
+    root = gui_app.create_root(prefer_dnd=False)
+    root.withdraw()
+    try:
+        app = gui_app.TranscriberApp(root)
+        dark = ui_theme.STUDIO_TOKENS["dark"]
+        assert app.log_text.cget("background") == dark["surface"]
+        assert app.log_text.cget("foreground") == dark["fg"]
+        app._on_toggle_theme()
+        light = ui_theme.STUDIO_TOKENS["light"]
+        assert app.log_text.cget("background") == light["surface"]
     finally:
         root.destroy()
