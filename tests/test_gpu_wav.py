@@ -24,7 +24,7 @@ def test_extracts_16k_mono_with_duration(tmp_path):
     src = tmp_path / "src.wav"
     write_stereo_wav(src, seconds=1.0)
     out = tmp_path / "out.wav"
-    duration = extract_audio_to_wav(src, out)
+    duration, lead_in = extract_audio_to_wav(src, out)
     assert abs(duration - 1.0) < 0.05
     with wave.open(str(out), "rb") as wf:
         assert wf.getframerate() == 16000
@@ -38,6 +38,20 @@ def test_handles_emoji_filename(tmp_path):
     out = tmp_path / "out.wav"
     extract_audio_to_wav(src, out)
     assert out.is_file()
+
+
+def test_measures_leading_silence(tmp_path):
+    """사용자 버그 — 2초 무음 뒤 신호가 오면 lead_in ≈ 2.0초."""
+    src = tmp_path / "src.wav"
+    with wave.open(str(src), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"\x00\x00" * (44100 * 2))  # 2초 디지털 무음
+        wf.writeframes(b"\x00\x40" * 44100)  # 1초 신호 (진폭 16384 > 임계값 300)
+    duration, lead_in = extract_audio_to_wav(src, tmp_path / "out.wav")
+    assert abs(duration - 3.0) < 0.05
+    assert abs(lead_in - 2.0) < 0.2
 
 
 def test_opens_wav_before_decode_finished(monkeypatch, tmp_path):

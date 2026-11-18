@@ -282,12 +282,19 @@ def _footer_count(lines: list[str]) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _stamp_issues(stamps: list[tuple[int, int, int]], duration_sec: float | None) -> list[str]:
-    """타임스탬프 파생 검사 — 역순/시작/커버리지/묵음 갭. 짧은 영상(duration<60)은 커버리지·갭 생략."""
+def _stamp_issues(
+    stamps: list[tuple[int, int, int]],
+    duration_sec: float | None,
+    lead_in_sec: float = 0.0,
+) -> list[str]:
+    """타임스탬프 파생 검사 — 역순/시작/커버리지/묵음 갭. 짧은 영상(duration<60)은 커버리지·갭 생략.
+
+    시작 기준은 "첫 발화 + 60초" — 초반 무음(lead-in)이 긴 영상의 오타견을 막는다(사용자 버그).
+    """
     issues: list[str] = []
     if not all(a <= b for a, b in zip(stamps, stamps[1:])):
         issues.append("타임스탬프 역순")
-    if _stamp_seconds(stamps[0]) >= 60:
+    if _stamp_seconds(stamps[0]) >= 60 + lead_in_sec:
         issues.append(f"시작 시각 60초 이상 (첫 줄 {format_timestamp(_stamp_seconds(stamps[0]))})")
     if duration_sec is None or duration_sec < 60:
         return issues
@@ -303,8 +310,16 @@ def _stamp_issues(stamps: list[tuple[int, int, int]], duration_sec: float | None
     return issues
 
 
-def verify_transcript(txt: Path, video_stem: str, duration_sec: float | None) -> VerifyResult:
-    """완성본 txt의 무결성을 검사한다 — 설계 §7의 7항목(읽기/헤더/푸터/역순/시작/커버리지/갭 + part 잔존)."""
+def verify_transcript(
+    txt: Path,
+    video_stem: str,
+    duration_sec: float | None,
+    lead_in_sec: float = 0.0,
+) -> VerifyResult:
+    """완성본 txt의 무결성을 검사한다 — 설계 §7의 7항목(읽기/헤더/푸터/역순/시작/커버리지/갭 + part 잔존).
+
+    lead_in_sec: 오디오 선두 무음 길이(초) — 시작 검사 기준을 첫 발화 뒤 60초로 밀어낸다.
+    """
     issues: list[str] = []
     if txt.with_suffix(".txt.part").exists():
         issues.append(".txt.part 잔존 — 완성 계약 위반")
@@ -323,7 +338,7 @@ def verify_transcript(txt: Path, video_stem: str, duration_sec: float | None) ->
         if duration_sec is not None and duration_sec >= 60:
             issues.append("세그먼트 없음 — 음성 미검출 또는 오디오 유실 (커버리지 판정 불가)")
     else:
-        issues.extend(_stamp_issues(stamps, duration_sec))
+        issues.extend(_stamp_issues(stamps, duration_sec, lead_in_sec))
     return VerifyResult(not issues, issues)
 
 
@@ -347,6 +362,7 @@ class TranscribeOutcome:
     duration_sec: float
     cancelled: bool
     subtitle_rows: tuple[tuple[float, float, str], ...] = ()
+    lead_in_sec: float = 0.0  # 오디오 선두 무음(초) — GPU 경로만 실측, CPU 경로는 0.0(시작 검증 기존 동작)
 
 
 ProgressCB = Callable[[float, float, int], None]

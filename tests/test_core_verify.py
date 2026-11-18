@@ -114,3 +114,12 @@ def test_zero_segments_with_real_duration_fails(tmp_path):
     result = verify_transcript(txt, "clip", 400.0)
     assert result.ok is False
     assert any("세그먼트 없음" in issue for issue in result.issues)
+
+
+def test_start_check_relative_to_leading_silence(tmp_path):
+    """사용자 버그 — 초반 무음이 길면 시작 기준도 그만큼 뒤로 밀린다."""
+    txt = make_txt(tmp_path, [150.0, 590.0], duration=600.0)
+    ok = verify_transcript(txt, "clip", 600.0, lead_in_sec=150.0)
+    assert ok.ok  # 첫 발화 150초는 무음 기준 여유 60초 안
+    late = verify_transcript(txt, "clip", 600.0, lead_in_sec=80.0)
+    assert not late.ok and any("시작" in issue for issue in late.issues)  # 150 ≥ 80+60 → 실제 지연은 여전 검출
