@@ -172,3 +172,37 @@ def test_poll_ui_queue_reschedules_after_handler_error():
         raised = True
     assert raised  # 예외는 전파되되(기존 계약)
     assert app.root.after_calls and app.root.after_calls[0][0] == gui_app.POLL_MS  # 재스케줄 보장
+
+
+def test_no_emoji_in_labels_and_logs():
+    """unslop — 위젯 라벨·로그 문자열에서 이모지 장식을 금지한다."""
+    from pathlib import Path
+
+    src = Path(gui_app.__file__).read_text(encoding="utf-8")
+    for ch in ("📁", "📂", "📝", "🗂", "▶"):
+        assert ch not in src
+
+
+def test_dock_label_deduplicates_matching_percents():
+    """unslop — 현재 진행률이 전체와 같으면 '전체 N%' 하나만 표시한다."""
+    import types
+
+    def make_app(statuses, cur_index):
+        seen = {}
+        app = types.SimpleNamespace(
+            overall_bar={"value": 0.0},
+            dock_label=types.SimpleNamespace(configure=lambda **kw: seen.update(kw)),
+            rows=[types.SimpleNamespace(status=s) for s in statuses],
+            tree=types.SimpleNamespace(set=lambda *a: None),
+        )
+        app._overall_percent = gui_app.TranscriberApp._overall_percent.__get__(app)
+        return app, seen, cur_index
+
+    # 1행 — 현재 진행률 == 전체 진행률 → 중복 제거
+    app, seen, idx = make_app(["대기"], 0)
+    gui_app.TranscriberApp._set_progress(app, idx, 62.0, 100.0, 10.0)
+    assert seen["text"] == "전체 62%"
+    # 2행 — 현재 62% vs 전체 81%(1행 완료 가중) → 둘 다 표시
+    app, seen, idx = make_app(["완료", "대기"], 1)
+    gui_app.TranscriberApp._set_progress(app, idx, 62.0, 100.0, 10.0)
+    assert seen["text"].startswith("전체 81%") and "현재" in seen["text"]

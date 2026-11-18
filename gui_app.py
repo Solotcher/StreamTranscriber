@@ -149,8 +149,8 @@ def register_drop_target(root, handler) -> bool:
 def _dnd_unavailable_message(root) -> str:
     """드롭 등록 실패 사유를 사용자 문구로 반환 — GUI 로그 표시용."""
     if getattr(root, "_dnd_enabled", False):
-        return "드래그 추가 등록에 실패했습니다 — 📁 파일 추가 버튼을 사용하세요 ((app.log) 참고)"
-    return "드래그 추가를 사용할 수 없습니다 — 📁 파일 추가 버튼을 사용하세요"
+        return "드래그 추가 등록에 실패했습니다 — 파일 추가 버튼을 사용하세요 ((app.log) 참고)"
+    return "드래그 추가를 사용할 수 없습니다 — 파일 추가 버튼을 사용하세요"
 
 STATUS_PENDING = "대기"
 STATUS_RUNNING = "변환 중…"
@@ -244,13 +244,13 @@ class TranscriberApp:
     def _build_toolbar(self) -> None:
         row1 = ttk.Frame(self.root, padding=(10, 6))
         row1.pack(fill="x")
-        self.add_files_btn = ttk.Button(row1, text="📁 파일 추가", command=self._on_add_files)
+        self.add_files_btn = ttk.Button(row1, text="파일 추가", command=self._on_add_files)
         self.add_files_btn.pack(side="left")
-        self.add_folder_btn = ttk.Button(row1, text="📂 폴더 추가", command=self._on_add_folder)
+        self.add_folder_btn = ttk.Button(row1, text="폴더 추가", command=self._on_add_folder)
         self.add_folder_btn.pack(side="left", padx=(6, 0))
-        self.txt_file_btn = ttk.Button(row1, text="📝 TXT 파일", command=self._on_convert_txt_files)
+        self.txt_file_btn = ttk.Button(row1, text="TXT 파일", command=self._on_convert_txt_files)
         self.txt_file_btn.pack(side="left", padx=(14, 0))
-        self.txt_folder_btn = ttk.Button(row1, text="🗂️ TXT 폴더", command=self._on_convert_txt_folder)
+        self.txt_folder_btn = ttk.Button(row1, text="TXT 폴더", command=self._on_convert_txt_folder)
         self.txt_folder_btn.pack(side="left", padx=(6, 0))
         ttk.Label(row1, text="모델:").pack(side="left", padx=(18, 4))
         self.model_combo = ttk.Combobox(
@@ -305,7 +305,7 @@ class TranscriberApp:
         self.dock_label.pack(anchor="w", pady=(4, 0))
         control = ttk.Frame(frame)
         control.pack(fill="x", pady=(4, 0))
-        self.start_btn = ttk.Button(control, text="▶ 변환 시작", command=self._on_start)
+        self.start_btn = ttk.Button(control, text="변환 시작", command=self._on_start)
         self.start_btn.pack(side="left")
         self.remove_btn = ttk.Button(control, text="선택 제거", command=self._on_remove_selected)
         self.remove_btn.pack(side="right")
@@ -802,8 +802,13 @@ class TranscriberApp:
         text = f"{frac * 100:.0f}% · {format_eta(eta)}" if eta >= 1 else f"{frac * 100:.0f}%"
         self.rows[index].progress_text = text
         self.tree.set(str(index), "progress", text)
-        self.overall_bar["value"] = self._overall_percent(index, frac)
-        self.dock_label.configure(text=f"전체 {self.overall_bar['value']:.0f}% · 현재 {text}")
+        overall = self._overall_percent(index, frac)
+        self.overall_bar["value"] = overall
+        overall_text = f"전체 {overall:.0f}%"
+        if f"{frac * 100:.0f}%" == f"{overall:.0f}%":  # 현재 == 전체 → 중복 표기 제거
+            self.dock_label.configure(text=overall_text)
+        else:
+            self.dock_label.configure(text=f"{overall_text} · 현재 {text}")
 
     def _overall_percent(self, cur_index: int, cur_frac: float) -> float:
         """전체 진행률 — 파일 수 가중(건당 1/N), 현재 파일은 진행 분수만큼 기여."""
@@ -819,7 +824,7 @@ class TranscriberApp:
     def _finish_batch(self) -> None:
         self.worker = None
         self._set_editing_enabled(True)
-        self.start_btn.configure(text="▶ 변환 시작", command=self._on_start)
+        self.start_btn.configure(text="변환 시작", command=self._on_start)
         done = sum(1 for r in self.rows if r.status == STATUS_DONE_OK)
         fails = sum(1 for r in self.rows if r.status.startswith("검증 FAIL"))
         self.overall_bar["value"] = 100.0 if fails == 0 and done else self.overall_bar["value"]
