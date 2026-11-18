@@ -223,14 +223,14 @@ class TranscriberApp:
         self._apply_status_colors()  # 위젯 전부 준비된 뒤 토큰색 적용(로그 Text 포함)
 
     def _build_header(self) -> None:
-        header = ttk.Frame(self.root, padding=(10, 8))
+        header = ttk.Frame(self.root, padding=(12, 8))
         header.pack(fill="x")
         ttk.Label(header, text="방송 스크립트 변환기", font=("", 13, "bold")).pack(side="left")
         self.theme_btn = ttk.Button(header, text="테마 ▾", width=8, command=self._on_toggle_theme)
         self.theme_btn.pack(side="right")
 
     def _build_status_cards(self) -> None:
-        cards = ttk.Frame(self.root, padding=(10, 0))
+        cards = ttk.Frame(self.root, padding=(12, 0))
         cards.pack(fill="x")
         self.card_count_labels = {}
         for key, label in (("pending", "대기"), ("running", "변환중"), ("done", "완료 · OK")):
@@ -242,17 +242,17 @@ class TranscriberApp:
             self.card_count_labels[key] = count
 
     def _build_toolbar(self) -> None:
-        row1 = ttk.Frame(self.root, padding=(10, 6))
+        row1 = ttk.Frame(self.root, padding=(12, 8))
         row1.pack(fill="x")
         self.add_files_btn = ttk.Button(row1, text="파일 추가", command=self._on_add_files)
         self.add_files_btn.pack(side="left")
         self.add_folder_btn = ttk.Button(row1, text="폴더 추가", command=self._on_add_folder)
-        self.add_folder_btn.pack(side="left", padx=(6, 0))
+        self.add_folder_btn.pack(side="left", padx=(8, 0))
         self.txt_file_btn = ttk.Button(row1, text="TXT 파일", command=self._on_convert_txt_files)
-        self.txt_file_btn.pack(side="left", padx=(14, 0))
+        self.txt_file_btn.pack(side="left", padx=(16, 0))
         self.txt_folder_btn = ttk.Button(row1, text="TXT 폴더", command=self._on_convert_txt_folder)
-        self.txt_folder_btn.pack(side="left", padx=(6, 0))
-        ttk.Label(row1, text="모델:").pack(side="left", padx=(18, 4))
+        self.txt_folder_btn.pack(side="left", padx=(8, 0))
+        ttk.Label(row1, text="모델:").pack(side="left", padx=(16, 4))
         self.model_combo = ttk.Combobox(
             row1, values=[display for display, _ in MODEL_CHOICES], state="readonly", width=16
         )
@@ -265,22 +265,22 @@ class TranscriberApp:
         self.device_combo.current(0)
         self.device_combo.pack(side="left")
 
-        row2 = ttk.Frame(self.root, padding=(10, 0))
+        row2 = ttk.Frame(self.root, padding=(12, 0))
         row2.pack(fill="x")
         ttk.Label(row2, text="자막:").pack(side="left")
         self.srt_var = tk.BooleanVar(value=False)
         self.srt_check = ttk.Checkbutton(row2, text="SRT", variable=self.srt_var)
-        self.srt_check.pack(side="left", padx=(6, 0))
+        self.srt_check.pack(side="left", padx=(8, 0))
         self.smi_var = tk.BooleanVar(value=False)
         self.smi_check = ttk.Checkbutton(row2, text="SMI", variable=self.smi_var)
-        self.smi_check.pack(side="left", padx=(6, 0))
+        self.smi_check.pack(side="left", padx=(8, 0))
         self.hint_label = ttk.Label(
             row2, text="드래그 앤 드롭 지원 · 모델 캐시: large-v3 · small"
         )
         self.hint_label.pack(side="right")
 
     def _build_queue(self) -> None:
-        frame = ttk.Frame(self.root, padding=(10, 8))
+        frame = ttk.Frame(self.root, padding=(12, 8))
         frame.pack(fill="both", expand=True)
         columns = ("name", "status", "progress")
         self.tree = ttk.Treeview(frame, columns=columns, show="headings", height=10)
@@ -297,7 +297,7 @@ class TranscriberApp:
         scroll.pack(side="right", fill="y")
 
     def _build_dock(self) -> None:
-        frame = ttk.Frame(self.root, padding=(10, 6))
+        frame = ttk.Frame(self.root, padding=(12, 8))
         frame.pack(fill="x")
         self.overall_bar = ttk.Progressbar(frame, maximum=100.0)
         self.overall_bar.pack(fill="x")
@@ -310,10 +310,10 @@ class TranscriberApp:
         self.remove_btn = ttk.Button(control, text="선택 제거", command=self._on_remove_selected)
         self.remove_btn.pack(side="right")
         self.clear_btn = ttk.Button(control, text="전체 삭제", command=self._on_clear_all)
-        self.clear_btn.pack(side="right", padx=(0, 6))
+        self.clear_btn.pack(side="right", padx=(0, 8))
 
     def _build_log(self) -> None:
-        wrapper = ttk.Frame(self.root, padding=(10, 0))
+        wrapper = ttk.Frame(self.root, padding=(12, 0))
         wrapper.pack(fill="x")
         self._last_log_line = ""
         self._log_expanded = False
