@@ -104,3 +104,24 @@ def test_create_root_fallback_without_dnd(monkeypatch):
         assert current in (ui_theme.THEME_DARK, ui_theme.THEME_LIGHT)
     finally:
         root.destroy()
+
+
+def test_widget_styles_follow_current_theme():
+    """감사 결함급 — 다크에서 Treeview 본문이 흰색·Progressbar 기본 스타일인 것을 핀다."""
+    root = gui_app.create_root(prefer_dnd=False)
+    root.withdraw()
+    try:
+        dark = ui_theme.STUDIO_TOKENS["dark"]
+        light = ui_theme.STUDIO_TOKENS["light"]
+        fb = root.tk.call("ttk::style", "configure", "Treeview", "-fieldbackground")
+        assert fb == dark["surface"]
+        bar = root.tk.call(
+            "ttk::style", "configure", "Horizontal.TProgressbar", "-background"
+        )
+        assert bar == dark["primary"]
+        app = gui_app.TranscriberApp(root)
+        app._on_toggle_theme()
+        fb2 = root.tk.call("ttk::style", "configure", "Treeview", "-fieldbackground")
+        assert fb2 == light["surface"]  # 토글 후에도 토큰 추종
+    finally:
+        root.destroy()

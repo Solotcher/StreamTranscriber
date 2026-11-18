@@ -163,6 +163,7 @@ def ensure_studio_style(root) -> str:
     if current not in (THEME_DARK, THEME_LIGHT):
         style.theme_use(THEME_DARK)
         current = THEME_DARK
+    apply_widget_tokens(root)
     return current
 
 
@@ -171,9 +172,30 @@ def current_tokens(root) -> dict[str, str]:
     return STUDIO_TOKENS["light"] if _current_theme(root) == THEME_LIGHT else STUDIO_TOKENS["dark"]
 
 
+def apply_widget_tokens(root) -> None:
+    """Treeview·Heading·Progressbar를 현재 테마 토큰으로 강제 적용한다 — 감사 결함급.
+
+    패밀리 등록만으로는 이 위젯들이 기본 스타일로 남아 다크에서 흰 본문·밝은 채움이 나온다.
+    토글 후에도 반드시 다시 호출된다(호출 경로: ensure_studio_style·toggle_studio_theme).
+    """
+    t = current_tokens(root)
+    style = _style_for(root)
+    style.configure("Treeview", background=t["surface"], fieldbackground=t["surface"], foreground=t["fg"])
+    style.configure("Treeview.Heading", background=t["bg"], foreground=t["fg"])
+    style.configure(
+        "Horizontal.TProgressbar",
+        troughcolor=t["bg"],
+        background=t["primary"],
+        bordercolor=t["bg"],
+        lightcolor=t["primary"],
+        darkcolor=t["primary"],
+    )
+
+
 def toggle_studio_theme(root) -> str:
     """studio-dark ↔ latte-light 전환 — 새 테마명을 반환한다."""
     style = _style_for(root)
     new = THEME_LIGHT if _current_theme(root) == THEME_DARK else THEME_DARK
     style.theme_use(new)
+    apply_widget_tokens(root)
     return new
