@@ -1,6 +1,7 @@
 """transcriber_core 엔진 래퍼 테스트 — fake 모델로 엔진 계약·취소·진행·원자적 완성을 핀다."""
 
 import threading
+import typing
 from types import SimpleNamespace
 
 from transcriber_core import (
@@ -100,3 +101,11 @@ def test_cancel_mid_stream_keeps_part_and_stops(tmp_path):
     assert seen == [1]
     assert not transcript_path_for(video).exists()
     assert partial_path_for(video).exists()
+
+
+def test_type_hints_resolve_without_nameerror():
+    """감사 Must — future annotations로 잠복한 threading 미임포트를 핀다."""
+    import transcriber_core
+
+    typing.get_type_hints(transcriber_core._write_segments)
+    typing.get_type_hints(transcriber_core.transcribe_video)
