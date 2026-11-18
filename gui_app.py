@@ -777,7 +777,8 @@ class TranscriberApp:
                 self._handle_event(self.ui_queue.get_nowait())
         except queue.Empty:
             pass
-        self.root.after(POLL_MS, self._poll_ui_queue)
+        finally:
+            self.root.after(POLL_MS, self._poll_ui_queue)
 
     def _handle_event(self, event: tuple) -> None:
         kind = event[0]

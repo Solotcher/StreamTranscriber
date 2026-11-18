@@ -141,3 +141,34 @@ def test_log_text_uses_theme_tokens():
         assert app.log_text.cget("background") == light["surface"]
     finally:
         root.destroy()
+
+
+def test_poll_ui_queue_reschedules_after_handler_error():
+    """감사 Should — _handle_event 예외 후에도 after 체인이 살아 있어야 한다."""
+    import queue as q
+
+    class FakeRoot:
+        def __init__(self):
+            self.after_calls = []
+
+        def after(self, ms, fn):
+            self.after_calls.append((ms, fn))
+
+    class FakeApp:
+        root = FakeRoot()
+        ui_queue = q.Queue()
+
+        @staticmethod
+        def _handle_event(event):
+            raise RuntimeError("붕괴")
+
+    app = FakeApp()
+    app.ui_queue.put(("status", 0, "t"))
+    app._poll_ui_queue = gui_app.TranscriberApp._poll_ui_queue.__get__(app)
+    raised = False
+    try:
+        app._poll_ui_queue()
+    except RuntimeError:
+        raised = True
+    assert raised  # 예외는 전파되되(기존 계약)
+    assert app.root.after_calls and app.root.after_calls[0][0] == gui_app.POLL_MS  # 재스케줄 보장
