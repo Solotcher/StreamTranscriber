@@ -21,7 +21,6 @@ from transcriber_core import (
     MODEL_CHOICES,
     PLAN_RETRANSCRIBE,
     PLAN_SKIP,
-    PLAN_TRANSCRIBE,
     TranscribeConfig,
     allow_sleep,
     collect_mp4s,
