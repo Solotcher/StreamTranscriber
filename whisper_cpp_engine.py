@@ -440,7 +440,8 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
 
     whisper-cli는 공식 빌드 기준 flac/mp3/ogg/wav만 디코딩하므로(스파이크 실증) PyAV가
     디코딩을 담당한다. 원본 경로(한글·이모지)는 PyAV만 접촉한다 — Review Focus 1.
-    실패 시 예외를 그대로 전파한다(호출부에서 GPU 실패로 분류).
+    디코딩과 동시에 스트리밍 기록한다 — 6시간 오디오도 RAM에 축적되지 않는다(감사 Should).
+    실패 시 예외를 그대로 전파한다(호출부에서 GPU 실패로 분류, 부분 wav는 work_dir 정리 폐기).
     """
     import av
 
@@ -448,26 +449,22 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
     try:
         audio_stream = container.streams.audio[0]
         resampler = av.AudioResampler(format="s16", layout="mono", rate=_WAV_TARGET_RATE)
-        chunks: list[bytes] = []
         total_samples = 0
-        for packet in container.demux(audio_stream):
-            for frame in packet.decode():
-                for resampled in resampler.resample(frame):
-                    arr = resampled.to_ndarray()  # s16 mono → shape (1, N)
-                    data = arr.reshape(-1).tobytes()
-                    chunks.append(data)
-                    total_samples += len(data) // 2
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(_WAV_TARGET_RATE)
+            for packet in container.demux(audio_stream):
+                for frame in packet.decode():
+                    for resampled in resampler.resample(frame):
+                        arr = resampled.to_ndarray()  # s16 mono → shape (1, N)
+                        data = arr.reshape(-1).tobytes()
+                        wf.writeframes(data)
+                        total_samples += len(data) // 2
     finally:
         container.close()
 
-    duration_sec = total_samples / _WAV_TARGET_RATE
-    with wave.open(str(out_wav), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(_WAV_TARGET_RATE)
-        for data in chunks:
-            wf.writeframes(data)
-    return duration_sec
+    return total_samples / _WAV_TARGET_RATE
 
 
 def parse_transcription_json(json_text: str) -> list[tuple[float, float, str]]:

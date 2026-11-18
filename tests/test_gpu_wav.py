@@ -38,3 +38,40 @@ def test_handles_emoji_filename(tmp_path):
     out = tmp_path / "out.wav"
     extract_audio_to_wav(src, out)
     assert out.is_file()
+
+
+def test_opens_wav_before_decode_finished(monkeypatch, tmp_path):
+    """감사 Should — chunks 전체 축적(~660MB) 대신 스트리밍 기록을 핀다."""
+    import sys
+    import types
+
+    import numpy as np
+
+    import whisper_cpp_engine as wce
+
+    events = []
+    real_open = wave.open
+
+    def spy_open(*a, **k):
+        events.append("wav-open")
+        return real_open(*a, **k)
+
+    class FakeResampled:
+        def to_ndarray(self):
+            return np.zeros((1, 160), dtype=np.int16)
+
+    fake_av = types.SimpleNamespace()
+    fake_av.AudioResampler = lambda **k: types.SimpleNamespace(
+        resample=lambda frame: (events.append("decode"), [FakeResampled()])[1]
+    )
+    fake_av.open = lambda path: types.SimpleNamespace(
+        streams=types.SimpleNamespace(audio=[object()]),
+        demux=lambda s: iter([types.SimpleNamespace(decode=lambda: iter([object()]))]),
+        close=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    monkeypatch.setattr(wce.wave, "open", spy_open)
+
+    out = tmp_path / "out.wav"
+    extract_audio_to_wav(tmp_path / "in.wav", out)
+    assert events == ["wav-open", "decode"]  # 열기가 디코딩보다 먼저 = 스트리밍
