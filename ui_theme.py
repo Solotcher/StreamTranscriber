@@ -109,6 +109,9 @@ def _style_for(root):
         # 2026-11-19 실증 환경 결함 — 백신·인덱서가 Tk 라이브러리 파일을 일시적으로
         # 읽지 못해("couldn't read file ... no such file or directory") Style 초기화가
         # 실패한다. 곧 다시 읽히므로 1회 재시도로 흡수한다(정적 결함은 재시도로 안 낫는다).
+        # engine.py는 인스턴스를 먼저 등록하고 초기화하므로, 독이 된 싱글턴을 비우지
+        # 않으면 재시도가 조기 반환으로 무효화된다(리뷰 지적).
+        ttkb.Style.instance = None
         style = ttkb.Style()
     _register_families(style)
     return style

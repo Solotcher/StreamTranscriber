@@ -160,3 +160,42 @@ def test_style_creation_retries_transient_tk_error(monkeypatch):
         assert isinstance(style, FlakyStyle) and calls["n"] == 2  # 1회 실패 후 재시도 성공
     finally:
         root.destroy()
+
+
+def test_style_retry_resets_poisoned_singleton(monkeypatch):
+    """리뷰 — 부분 초기화된 싱글턴(engine.py:145 할당 후 실패)은 재시도 시 조기 반환된다.
+    except 경로에서 싱글턴을 리셋해야 재시도가 실제 초기화를 다시 실행한다."""
+    import tkinter as tk
+
+    import ttkbootstrap as ttkb
+
+    root = make_tk_root()
+    root.withdraw()
+    calls = {"n": 0}
+
+    class PoisonStyle:
+        instance = None  # engine.py의 클래스 속성 계약
+
+        @classmethod
+        def get_instance(cls):
+            return ttkb.Style.instance
+
+        def __init__(self):
+            if ttkb.Style.instance is not None:
+                return  # engine.py:101-104 조기 반환 — 기존(독이 된) 인스턴스 재사용
+            ttkb.Style.instance = self
+            self.master = root  # 같은 루트에 바인딩 — 사전 리셋이 걸리지 않는 상황
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise tk.TclError('couldn\'t read file ".../menubutton.tcl": no such file or directory')
+
+        def theme_names(self):
+            return {ui_theme.THEME_DARK, ui_theme.THEME_LIGHT}
+
+    monkeypatch.setattr(ttkb, "Style", PoisonStyle)
+    try:
+        style = ui_theme._style_for(root)
+        assert calls["n"] == 2  # 리셋이 있어야 두 번째 생성이 실제 초기화를 다시 실행
+        assert style is ttkb.Style.instance
+    finally:
+        root.destroy()
