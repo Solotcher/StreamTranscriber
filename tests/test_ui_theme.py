@@ -1,5 +1,7 @@
 """ui_theme 계약 — 스펙 §7 토큰, 상태 분류, 카드 카운트(기존 포함)."""
 
+from conftest import make_tk_root
+
 import ui_theme
 import gui_app
 from gui_app import (
@@ -45,7 +47,7 @@ def test_card_counts_includes_existing_done():
 def test_ensure_and_toggle_studio_theme():
     import tkinter as tk
 
-    root = tk.Tk()
+    root = make_tk_root()
     root.withdraw()
     try:
         current = ui_theme.ensure_studio_style(root)
@@ -60,7 +62,7 @@ def test_ensure_and_toggle_studio_theme():
 def test_ensure_studio_style_is_idempotent():
     import tkinter as tk
 
-    root = tk.Tk()
+    root = make_tk_root()
     root.withdraw()
     try:
         first = ui_theme.ensure_studio_style(root)
@@ -151,7 +153,7 @@ def test_style_creation_retries_transient_tk_error(monkeypatch):
             return {ui_theme.THEME_DARK, ui_theme.THEME_LIGHT}  # 등록 생략 경로
 
     monkeypatch.setattr(ttkb, "Style", FlakyStyle)
-    root = tk.Tk()
+    root = make_tk_root()
     root.withdraw()
     try:
         style = ui_theme._style_for(root)
