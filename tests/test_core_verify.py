@@ -123,3 +123,5 @@ def test_start_check_relative_to_leading_silence(tmp_path):
     assert ok.ok  # 첫 발화 150초는 무음 기준 여유 60초 안
     late = verify_transcript(txt, "clip", 600.0, lead_in_sec=80.0)
     assert not late.ok and any("시작" in issue for issue in late.issues)  # 150 ≥ 80+60 → 실제 지연은 여전 검출
+    start_issue = [i for i in late.issues if "시작" in i][0]
+    assert "00:02:20" in start_issue  # 리뷰 Minor — 문구가 실제 판정 기준(60+lead_in=140초)을 표시

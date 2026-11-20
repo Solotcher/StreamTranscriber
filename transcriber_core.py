@@ -295,7 +295,10 @@ def _stamp_issues(
     if not all(a <= b for a, b in zip(stamps, stamps[1:])):
         issues.append("타임스탬프 역순")
     if _stamp_seconds(stamps[0]) >= 60 + lead_in_sec:
-        issues.append(f"시작 시각 60초 이상 (첫 줄 {format_timestamp(_stamp_seconds(stamps[0]))})")
+        issues.append(
+            f"시작 시각 기준 초과 (기준 {format_timestamp(60 + lead_in_sec)}"
+            f" / 첫 줄 {format_timestamp(_stamp_seconds(stamps[0]))})"
+        )
     if duration_sec is None or duration_sec < 60:
         return issues
     seconds = [_stamp_seconds(stamp) for stamp in stamps]
