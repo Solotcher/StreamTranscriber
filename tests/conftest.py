@@ -2,7 +2,27 @@
 
 import tkinter as tk
 
+import gui_app
 import pytest
+
+
+def make_studio_root(prefer_dnd: bool = True, require_dnd: bool = False):
+    """create_root 헬퍼 — 일시 TclError를 1회 재생성으로 흡수한다(리뷰 Important).
+
+    require_dnd=True면 DnD 폴백(_dnd_enabled=False, 제품이 예외를 삼키는 경로)도 일시
+    실패로 보고 1회 재생성한다. 폴백 자체가 정답인 테스트(DnD 차단 시나리오)는
+    require_dnd=False로 두어 폴백 결과를 그대로 받는다. 2회 모두 실패하면 TclError 전파.
+    """
+    root = None
+    for _ in range(2):
+        try:
+            root = gui_app.create_root(prefer_dnd=prefer_dnd)
+        except tk.TclError:
+            continue
+        if not require_dnd or getattr(root, "_dnd_enabled", False):
+            return root
+        root.destroy()
+    raise tk.TclError("tk 일시 실패가 재시도 후에도 지속")
 
 
 def make_tk_root(root_factory=tk.Tk):

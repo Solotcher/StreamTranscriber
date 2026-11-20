@@ -1,9 +1,11 @@
 """안3 스튜디오 레이아웃 계약 — 도크 버튼·힌트 문구·상태 카드·접이식 로그."""
 
 import types
+import tkinter as tk
 
 import gui_app
 import ui_theme
+from conftest import make_studio_root
 
 
 def test_clear_all_refused_while_running():
@@ -46,7 +48,7 @@ def test_clear_all_never_touches_output_files(tmp_path, monkeypatch):
 
 def test_app_layout_matches_studio_spec():
     """실루트 기동 — 안3 골격(3열 큐·도크 버튼·테마 버튼·힌트 문구)을 핀다."""
-    root = gui_app.create_root(prefer_dnd=False)
+    root = make_studio_root(prefer_dnd=False)
     root.withdraw()
     try:
         app = gui_app.TranscriberApp(root)
@@ -93,7 +95,7 @@ def test_update_status_cards_sets_counts(monkeypatch):
 
 
 def test_toggle_theme_reapplies_status_colors():
-    root = gui_app.create_root(prefer_dnd=False)
+    root = make_studio_root(prefer_dnd=False)
     root.withdraw()
     try:
         app = gui_app.TranscriberApp(root)
@@ -107,7 +109,7 @@ def test_toggle_theme_reapplies_status_colors():
 
 def test_set_row_updates_row_tag():
     """리뷰 C1 — 상태 변경 시 행 태그(색)도 갱신되어야 한다(배치 중 유일한 갱신 경로)."""
-    root = gui_app.create_root(prefer_dnd=False)
+    root = make_studio_root(prefer_dnd=False)
     root.withdraw()
     try:
         app = gui_app.TranscriberApp(root)
@@ -129,7 +131,7 @@ def test_light_theme_resolves_latte_family():
 
 def test_log_text_uses_theme_tokens():
     """리뷰 I2 — 로그 tk.Text는 토큰색을 쓴다(기본 SystemWindow=흰색 박스 방지)."""
-    root = gui_app.create_root(prefer_dnd=False)
+    root = make_studio_root(prefer_dnd=False)
     root.withdraw()
     try:
         app = gui_app.TranscriberApp(root)
@@ -206,3 +208,47 @@ def test_dock_label_deduplicates_matching_percents():
     app, seen, idx = make_app(["완료", "대기"], 1)
     gui_app.TranscriberApp._set_progress(app, idx, 62.0, 100.0, 10.0)
     assert seen["text"].startswith("전체 81%") and "현재" in seen["text"]
+
+
+def test_make_studio_root_retries_transient_failures(monkeypatch):
+    """리뷰 Important — create_root 경로의 일시 TclError·DnD 폴백을 1회 재생성으로 흡수한다."""
+    from conftest import make_studio_root
+
+    calls = {"n": 0}
+
+    def tcl_error_first(prefer_dnd):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise tk.TclError('couldn\'t read file ".../init.tcl": no such file or directory')
+        return types.SimpleNamespace(_dnd_enabled=prefer_dnd, destroy=lambda: None)
+
+    monkeypatch.setattr(gui_app, "create_root", tcl_error_first)
+    root = make_studio_root(prefer_dnd=False)
+    assert calls["n"] == 2 and root._dnd_enabled is False  # 예외 전파형: 재시도 성공
+
+    calls["n"] = 0
+
+    def dnd_fallback_first(prefer_dnd):
+        calls["n"] += 1
+        return types.SimpleNamespace(_dnd_enabled=(calls["n"] > 1), destroy=lambda: None)  # 1회째 폴백 흉내
+
+    monkeypatch.setattr(gui_app, "create_root", dnd_fallback_first)
+    root = make_studio_root(require_dnd=True)
+    assert calls["n"] == 2 and root._dnd_enabled is True  # 폴백 삼킴형: 재생성으로 회복
+
+
+def test_make_studio_root_returns_fallback_without_requirement(monkeypatch):
+    """폴백이 정답인 시나리오(DnD 차단) — require_dnd=False면 폴백 결과를 그대로 받는다."""
+    import types
+
+    from conftest import make_studio_root
+
+    calls = {"n": 0}
+
+    def always_fallback(prefer_dnd):
+        calls["n"] += 1
+        return types.SimpleNamespace(_dnd_enabled=False, destroy=lambda: None)
+
+    monkeypatch.setattr(gui_app, "create_root", always_fallback)
+    root = make_studio_root()
+    assert calls["n"] == 1 and root._dnd_enabled is False  # 재생성 없이 폴백 반환

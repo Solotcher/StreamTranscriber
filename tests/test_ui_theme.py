@@ -1,6 +1,6 @@
 """ui_theme 계약 — 스펙 §7 토큰, 상태 분류, 카드 카운트(기존 포함)."""
 
-from conftest import make_tk_root
+from conftest import make_studio_root, make_tk_root
 
 import ui_theme
 import gui_app
@@ -74,7 +74,7 @@ def test_ensure_studio_style_is_idempotent():
 def test_create_root_uses_studio_theme_and_dnd(monkeypatch):
     logs = []
     monkeypatch.setattr(gui_app, "append_app_log", lambda m: logs.append(m))
-    root = gui_app.create_root()
+    root = make_studio_root(require_dnd=True)
     root.withdraw()
     try:
         assert getattr(root, "_dnd_enabled") is True
@@ -98,7 +98,7 @@ def test_create_root_fallback_without_dnd(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", blocked)
     logs = []
     monkeypatch.setattr(gui_app, "append_app_log", lambda m: logs.append(m))
-    root = gui_app.create_root()
+    root = make_studio_root()
     root.withdraw()
     try:
         assert getattr(root, "_dnd_enabled") is False
@@ -110,7 +110,7 @@ def test_create_root_fallback_without_dnd(monkeypatch):
 
 def test_widget_styles_follow_current_theme():
     """감사 결함급 — 다크에서 Treeview 본문이 흰색·Progressbar 기본 스타일인 것을 핀다."""
-    root = gui_app.create_root(prefer_dnd=False)
+    root = make_studio_root(prefer_dnd=False)
     root.withdraw()
     try:
         dark = ui_theme.STUDIO_TOKENS["dark"]
