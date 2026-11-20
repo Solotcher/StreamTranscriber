@@ -154,7 +154,7 @@ _WAV_TARGET_RATE = 16000
 _SILENCE_AMPLITUDE = 300  # s16 ≈ -40.8dBFS — 이 이하는 선두 무음으로 판정(룸 노이즈 흡수)
 
 
-def _signal_index(arr, offset: int) -> int:
+def _signal_index(arr: np.ndarray, offset: int) -> int:
     """청크 내 첫 신호 샘플의 절대 인덱스 — 없으면 -1.
 
     int16 abs 오버플로우(-32768이 그대로 반환됨)를 피하려 int32로 넓힌 뒤 판정한다(리뷰 Minor).
@@ -164,6 +164,7 @@ def _signal_index(arr, offset: int) -> int:
 
     idx = np.flatnonzero(np.abs(arr.astype(np.int32)) > _SILENCE_AMPLITUDE)
     return offset + int(idx[0]) if idx.size else -1
+
 
 STALL_TIMEOUT_SEC = 600
 # cli.cpp v1.9.5: fprintf(stderr, "%s: progress = %3d%%\n", __func__, progress)

@@ -1,4 +1,4 @@
-﻿altgraph==0.17.5
+altgraph==0.17.5
 anyio==4.16.0
 av==15.1.0
 click==8.5.0
