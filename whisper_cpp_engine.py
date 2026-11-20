@@ -153,6 +153,18 @@ def find_whisper_cli() -> Path | None:
 _WAV_TARGET_RATE = 16000
 _SILENCE_AMPLITUDE = 300  # s16 ≈ -40.8dBFS — 이 이하는 선두 무음으로 판정(룸 노이즈 흡수)
 
+
+def _signal_index(arr, offset: int) -> int:
+    """청크 내 첫 신호 샘플의 절대 인덱스 — 없으면 -1.
+
+    int16 abs 오버플로우(-32768이 그대로 반환됨)를 피하려 int32로 넓힌 뒤 판정한다(리뷰 Minor).
+    """
+    # av와 동일한 지연 임포트 — numpy 로딩 비용을 엔진 미사용 경로가 부담하지 않는다
+    import numpy as np
+
+    idx = np.flatnonzero(np.abs(arr.astype(np.int32)) > _SILENCE_AMPLITUDE)
+    return offset + int(idx[0]) if idx.size else -1
+
 STALL_TIMEOUT_SEC = 600
 # cli.cpp v1.9.5: fprintf(stderr, "%s: progress = %3d%%\n", __func__, progress)
 PROGRESS_RE = re.compile(r"progress =\s*(\d+)%")
@@ -447,7 +459,6 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, float]:
     실패 시 예외를 그대로 전파한다(호출부에서 GPU 실패로 분류, 부분 wav는 work_dir 정리 폐기).
     """
     import av
-    import numpy as np
 
     container = av.open(str(video))
     try:
@@ -464,9 +475,7 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, float]:
                     for resampled in resampler.resample(frame):
                         arr = resampled.to_ndarray().reshape(-1)  # s16 mono
                         if lead_in_samples < 0:
-                            nonzero = np.flatnonzero(np.abs(arr) > _SILENCE_AMPLITUDE)
-                            if nonzero.size:
-                                lead_in_samples = total_samples + int(nonzero[0])
+                            lead_in_samples = _signal_index(arr, total_samples)
                         data = arr.tobytes()
                         wf.writeframes(data)
                         total_samples += arr.size

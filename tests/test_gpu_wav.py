@@ -54,6 +54,30 @@ def test_measures_leading_silence(tmp_path):
     assert abs(lead_in - 2.0) < 0.2
 
 
+def test_negative_fullscale_sample_counts_as_signal(tmp_path):
+    """리뷰 Minor — 풀스케일 음의 피크 구간에서도 lead_in이 신호 시작에서 잡힌다(통합 관측)."""
+    src = tmp_path / "src.wav"
+    with wave.open(str(src), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"\x00\x00" * 22050)  # 0.5초 디지털 무음
+        wf.writeframes(b"\x00\x80" * 4410)  # 0.1초 -32768 풀스케일 음의 피크
+    duration, lead_in = extract_audio_to_wav(src, tmp_path / "out.wav")
+    assert abs(lead_in - 0.5) < 0.05
+
+
+def test_signal_index_detects_fullscale_negative():
+    """리뷰 Minor — int16 abs 오버플로우(-32768 → -32768)도 신호로 검출해야 한다."""
+    import numpy as np
+
+    from whisper_cpp_engine import _signal_index
+
+    arr = np.array([0, -32768, 1000], dtype=np.int16)
+    assert _signal_index(arr, 22050) == 22051
+    assert _signal_index(np.zeros(5, dtype=np.int16), 0) == -1
+
+
 def test_opens_wav_before_decode_finished(monkeypatch, tmp_path):
     """감사 Should — chunks 전체 축적(~660MB) 대신 스트리밍 기록을 핀다."""
     import sys
