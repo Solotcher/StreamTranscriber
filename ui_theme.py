@@ -96,12 +96,20 @@ def _style_for(root):
     참조를 막기 위해 리셋한다. 잘못되면: 다중 루트를 동시에 쓰는 시나리오에서
     마지막 루트 기준으로 동작.
     """
+    import tkinter as tk
+
     import ttkbootstrap as ttkb
 
     instance = ttkb.Style.get_instance()
     if instance is not None and getattr(instance, "master", None) is not root:
         ttkb.Style.instance = None
-    style = ttkb.Style()
+    try:
+        style = ttkb.Style()
+    except tk.TclError:
+        # 2026-11-19 실증 환경 결함 — 백신·인덱서가 Tk 라이브러리 파일을 일시적으로
+        # 읽지 못해("couldn't read file ... no such file or directory") Style 초기화가
+        # 실패한다. 곧 다시 읽히므로 1회 재시도로 흡수한다(정적 결함은 재시도로 안 낫는다).
+        style = ttkb.Style()
     _register_families(style)
     return style
 

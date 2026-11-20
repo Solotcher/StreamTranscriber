@@ -125,3 +125,36 @@ def test_widget_styles_follow_current_theme():
         assert fb2 == light["surface"]  # 토글 후에도 토큰 추종
     finally:
         root.destroy()
+
+
+def test_style_creation_retries_transient_tk_error(monkeypatch):
+    """환경 결함 수습 — Style 생성이 일시 TclError(백신 등의 파일 미판돈)면 1회 재시도한다."""
+    import tkinter as tk
+
+    import ttkbootstrap as ttkb
+
+    calls = {"n": 0}
+
+    class FlakyStyle:
+        @classmethod
+        def get_instance(cls):
+            return None
+
+        def __init__(self):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise tk.TclError(
+                    'couldn\'t read file ".../ttk/menubutton.tcl": no such file or directory'
+                )
+
+        def theme_names(self):
+            return {ui_theme.THEME_DARK, ui_theme.THEME_LIGHT}  # 등록 생략 경로
+
+    monkeypatch.setattr(ttkb, "Style", FlakyStyle)
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        style = ui_theme._style_for(root)
+        assert isinstance(style, FlakyStyle) and calls["n"] == 2  # 1회 실패 후 재시도 성공
+    finally:
+        root.destroy()
