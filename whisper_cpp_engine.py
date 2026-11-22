@@ -151,20 +151,6 @@ def find_whisper_cli() -> Path | None:
 
 
 _WAV_TARGET_RATE = 16000
-_SILENCE_AMPLITUDE = 300  # s16 ≈ -40.8dBFS — 이 이하는 선두 무음으로 판정(룸 노이즈 흡수)
-
-
-def _signal_index(arr: np.ndarray, offset: int) -> int:
-    """청크 내 첫 신호 샘플의 절대 인덱스 — 없으면 -1.
-
-    int16 abs 오버플로우(-32768이 그대로 반환됨)를 피하려 int32로 넓힌 뒤 판정한다(리뷰 Minor).
-    """
-    # av와 동일한 지연 임포트 — numpy 로딩 비용을 엔진 미사용 경로가 부담하지 않는다
-    import numpy as np
-
-    idx = np.flatnonzero(np.abs(arr.astype(np.int32)) > _SILENCE_AMPLITUDE)
-    return offset + int(idx[0]) if idx.size else -1
-
 
 STALL_TIMEOUT_SEC = 600
 # cli.cpp v1.9.5: fprintf(stderr, "%s: progress = %3d%%\n", __func__, progress)
@@ -380,7 +366,7 @@ def transcribe_video_gpu(
     work_dir = Path(tempfile.mkdtemp(prefix="st-gpu-"))
     try:
         wav_path = work_dir / "audio.wav"
-        duration_sec, lead_in_sec = extract_audio_to_wav(video, wav_path)
+        duration_sec = extract_audio_to_wav(video, wav_path)
 
         gguf_filename, gguf_size = GGUF_MODEL_MAP[model_id]  # 미등록 id는 ValueError
         model_path = models_cache_dir() / gguf_filename
@@ -417,8 +403,7 @@ def transcribe_video_gpu(
             fh.write(build_footer(len(segments), elapsed))
         partial.replace(transcript_path_for(video))
         return TranscribeOutcome(
-            len(segments), elapsed, duration_sec, False, subtitle_rows=tuple(segments),
-            lead_in_sec=lead_in_sec,
+            len(segments), elapsed, duration_sec, False, subtitle_rows=tuple(segments)
         )
     except VulkanCancelledError:
         return _write_cancelled_part(partial, video, model_id, language,
@@ -450,13 +435,12 @@ def _write_cancelled_part(
     return TranscribeOutcome(0, elapsed, duration_sec, True)
 
 
-def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, float]:
-    """미디어 전 구간의 오디오를 16kHz 모노 s16 WAV로 추출한다 — 반환값은 (오디오 길이, 선두 무음 초).
+def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
+    """미디어 전 구간의 오디오를 16kHz 모노 s16 WAV로 추출한다 — 반환값은 오디오 길이(초).
 
     whisper-cli는 공식 빌드 기준 flac/mp3/ogg/wav만 디코딩하므로(스파이크 실증) PyAV가
     디코딩을 담당한다. 원본 경로(한글·이모지)는 PyAV만 접촉한다 — Review Focus 1.
     디코딩과 동시에 스트리밍 기록한다 — 6시간 오디오도 RAM에 축적되지 않는다(감사 Should).
-    선두 무음(lead-in)은 시작 검증 오타견 방지용으로 같은 스트림에서 실측한다(사용자 버그).
     실패 시 예외를 그대로 전파한다(호출부에서 GPU 실패로 분류, 부분 wav는 work_dir 정리 폐기).
     """
     import av
@@ -466,7 +450,6 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, float]:
         audio_stream = container.streams.audio[0]
         resampler = av.AudioResampler(format="s16", layout="mono", rate=_WAV_TARGET_RATE)
         total_samples = 0
-        lead_in_samples = -1  # -1 = 아직 무음 구간(신호 미검출)
         with wave.open(str(out_wav), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -475,17 +458,12 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, float]:
                 for frame in packet.decode():
                     for resampled in resampler.resample(frame):
                         arr = resampled.to_ndarray().reshape(-1)  # s16 mono
-                        if lead_in_samples < 0:
-                            lead_in_samples = _signal_index(arr, total_samples)
-                        data = arr.tobytes()
-                        wf.writeframes(data)
+                        wf.writeframes(arr.tobytes())
                         total_samples += arr.size
     finally:
         container.close()
 
-    duration_sec = total_samples / _WAV_TARGET_RATE
-    lead_in_sec = lead_in_samples / _WAV_TARGET_RATE if lead_in_samples >= 0 else duration_sec
-    return duration_sec, lead_in_sec
+    return total_samples / _WAV_TARGET_RATE
 
 
 def parse_transcription_json(json_text: str) -> list[tuple[float, float, str]]:
