@@ -54,13 +54,6 @@ def test_descending_timestamps_fail(tmp_path):
     assert any("역순" in issue for issue in result.issues)
 
 
-def test_start_beyond_one_minute_fails(tmp_path):
-    txt = make_txt(tmp_path, [65.0, 100.0])
-    result = verify_transcript(txt, "clip", 400.0)
-    assert result.ok is False
-    assert any("시작" in issue for issue in result.issues)
-
-
 def test_coverage_shortfall_fails(tmp_path):
     txt = make_txt(tmp_path, [1.0, 100.0])
     result = verify_transcript(txt, "clip", 1000.0)
@@ -116,12 +109,11 @@ def test_zero_segments_with_real_duration_fails(tmp_path):
     assert any("세그먼트 없음" in issue for issue in result.issues)
 
 
-def test_start_check_relative_to_leading_silence(tmp_path):
-    """사용자 버그 — 초반 무음이 길면 시작 기준도 그만큼 뒤로 밀린다."""
+def test_start_check_uses_gap_limit_not_fixed_60s(tmp_path):
+    """사용자 버그 B안 — 시작 기준은 묵음 갭 한도(600초): 3~10분 인트로는 OK, 그 이상은 검출."""
     txt = make_txt(tmp_path, [150.0, 590.0], duration=600.0)
-    ok = verify_transcript(txt, "clip", 600.0, lead_in_sec=150.0)
-    assert ok.ok  # 첫 발화 150초는 무음 기준 여유 60초 안
-    late = verify_transcript(txt, "clip", 600.0, lead_in_sec=80.0)
-    assert not late.ok and any("시작" in issue for issue in late.issues)  # 150 ≥ 80+60 → 실제 지연은 여전 검출
-    start_issue = [i for i in late.issues if "시작" in i][0]
-    assert "00:02:20" in start_issue  # 리뷰 Minor — 문구가 실제 판정 기준(60+lead_in=140초)을 표시
+    ok = verify_transcript(txt, "clip", 600.0)
+    assert ok.ok  # 첫 발화 150초(2.5분 인트로) — 600초 한도 내
+    late = make_txt(tmp_path, [700.0, 900.0], duration=900.0)
+    result = verify_transcript(late, "clip", 900.0)
+    assert not result.ok and any("시작" in i for i in result.issues)  # 11.6분 인트로 → 여전 검출

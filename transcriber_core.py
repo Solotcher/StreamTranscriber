@@ -289,14 +289,15 @@ def _stamp_issues(
 ) -> list[str]:
     """타임스탬프 파생 검사 — 역순/시작/커버리지/묵음 갭. 짧은 영상(duration<60)은 커버리지·갭 생략.
 
-    시작 기준은 "첫 발화 + 60초" — 초반 무음(lead-in)이 긴 영상의 오타견을 막는다(사용자 버그).
+    시작 기준은 묵음 갭 한도(600초) — 인트로 "공백"은 미세 노이즈를 포함해 진폭 기반
+    lead-in이 0으로 측정될 수 있어 고정 60초는 오타견했다(사용자 버그, 2026-11-23 재현).
     """
     issues: list[str] = []
     if not all(a <= b for a, b in zip(stamps, stamps[1:])):
         issues.append("타임스탬프 역순")
-    if _stamp_seconds(stamps[0]) >= 60 + lead_in_sec:
+    if _stamp_seconds(stamps[0]) >= MAX_GAP_SEC:
         issues.append(
-            f"시작 시각 기준 초과 (기준 {format_timestamp(60 + lead_in_sec)}"
+            f"시작 시각 기준 초과 (기준 {format_timestamp(MAX_GAP_SEC)}"
             f" / 첫 줄 {format_timestamp(_stamp_seconds(stamps[0]))})"
         )
     if duration_sec is None or duration_sec < 60:
