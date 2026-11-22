@@ -291,7 +291,8 @@ def _stamp_issues(stamps: list[tuple[int, int, int]], duration_sec: float | None
     issues: list[str] = []
     if not all(a <= b for a, b in zip(stamps, stamps[1:])):
         issues.append("타임스탬프 역순")
-    if _stamp_seconds(stamps[0]) >= MAX_GAP_SEC:
+    # 시작 기준과 갭 한도를 일부러 공유 — B안 계약(정각 600초까지 허용, 갭 검사의 >와 정렬)
+    if _stamp_seconds(stamps[0]) > MAX_GAP_SEC:
         issues.append(
             f"시작 시각 기준 초과 (기준 {format_timestamp(MAX_GAP_SEC)}"
             f" / 첫 줄 {format_timestamp(_stamp_seconds(stamps[0]))})"

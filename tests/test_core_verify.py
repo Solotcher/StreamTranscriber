@@ -117,3 +117,12 @@ def test_start_check_uses_gap_limit_not_fixed_60s(tmp_path):
     late = make_txt(tmp_path, [700.0, 900.0], duration=900.0)
     result = verify_transcript(late, "clip", 900.0)
     assert not result.ok and any("시작" in i for i in result.issues)  # 11.6분 인트로 → 여전 검출
+
+
+def test_start_boundary_at_gap_limit(tmp_path):
+    """리뷰 Important — 경계 연산자는 갭 검사(>)와 정렬: 첫 발화 정각 600초는 허용, 601초부터 검출."""
+    at = make_txt(tmp_path, [600.0, 900.0], duration=900.0)
+    assert verify_transcript(at, "clip", 900.0).ok  # 정각 10분 인트로도 OK
+    beyond = make_txt(tmp_path, [601.0, 900.0], duration=900.0)
+    r = verify_transcript(beyond, "clip", 900.0)
+    assert not r.ok and any("시작" in i for i in r.issues)
