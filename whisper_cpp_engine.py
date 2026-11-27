@@ -455,7 +455,14 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
             wf.setsampwidth(2)
             wf.setframerate(_WAV_TARGET_RATE)
             for packet in container.demux(audio_stream):
-                for frame in packet.decode():
+                try:
+                    frames = packet.decode()
+                except av.error.InvalidDataError:
+                    # 녹화 비정상 종료 등으로 손상된 패킷 — 건너뛰고 계속한다.
+                    # 2026-11-27 실증: 4시간 26분 녹화물의 마지막 패킷 1개 손상으로
+                    # 전사 전체가 중단된 사례(정상 구간은 100% 디코드됨).
+                    continue
+                for frame in frames:
                     for resampled in resampler.resample(frame):
                         arr = resampled.to_ndarray().reshape(-1)  # s16 mono
                         wf.writeframes(arr.tobytes())

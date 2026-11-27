@@ -75,3 +75,47 @@ def test_opens_wav_before_decode_finished(monkeypatch, tmp_path):
     out = tmp_path / "out.wav"
     extract_audio_to_wav(tmp_path / "in.wav", out)
     assert events == ["wav-open", "decode"]  # 열기가 디코딩보다 먼저 = 스트리밍
+
+
+def test_skips_corrupt_packets(monkeypatch, tmp_path):
+    """녹화 비정상 종료 — 손상된 패킷은 건너뛰고 나머지는 전부 기록한다(2026-11-27 진단)."""
+    import sys
+    import types
+
+    import av as real_av
+    import numpy as np
+
+    class FakeFrame:
+        def __init__(self, value):
+            self._value = value
+
+        def to_ndarray(self):
+            return np.full((1, 160), self._value, dtype=np.int16)
+
+    def make_packet(kind, value):
+        if kind == "corrupt":
+            def decode():
+                raise real_av.error.InvalidDataError(
+                    1094995529, "Invalid data found when processing input", None, None
+                )
+            return types.SimpleNamespace(decode=decode)
+        frame = FakeFrame(value)
+        return types.SimpleNamespace(decode=lambda: iter([frame]))
+
+    fake_av = types.SimpleNamespace()
+    fake_av.error = real_av.error
+    fake_av.AudioResampler = lambda **k: types.SimpleNamespace(resample=lambda f: [f])
+    fake_av.open = lambda path: types.SimpleNamespace(
+        streams=types.SimpleNamespace(audio=[object()]),
+        demux=lambda s: iter(
+            [make_packet("good", 100), make_packet("corrupt", None), make_packet("good", 300)]
+        ),
+        close=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+
+    out = tmp_path / "out.wav"
+    duration = extract_audio_to_wav(tmp_path / "in.wav", out)
+    with wave.open(str(out), "rb") as wf:
+        assert wf.getnframes() == 320  # 손상 앞뒤 정상 패킷 2개(160×2)만 기록
+    assert abs(duration - 320 / 16000) < 1e-6
