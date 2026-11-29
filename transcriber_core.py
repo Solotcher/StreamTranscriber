@@ -282,15 +282,23 @@ def _footer_count(lines: list[str]) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _stamp_issues(stamps: list[tuple[int, int, int]], duration_sec: float | None) -> list[str]:
-    """타임스탬프 파생 검사 — 역순/시작/커버리지/묵음 갭. 짧은 영상(duration<60)은 커버리지·갭 생략.
+def _stamp_issues(
+    stamps: list[tuple[int, int, int]],
+    duration_sec: float | None,
+    silence_class: bool = True,
+) -> list[str]:
+    """타임스탬프 파생 검사 — 역순(항상)/시작·커버리지·갭(silence_class일 때만).
 
     시작 기준은 묵음 갭 한도(600초) — 인트로 "공백"은 미세 노이즈를 포함해 진폭 기반
     lead-in이 0으로 측정될 수 있어 고정 60초는 오타견했다(사용자 버그, 2026-11-23 재현).
+    silence_class=False(오디오 무손실 확인)면 무음 휴리스틱 3종은 오타견이므로 생략한다 —
+    AFK 12.8분·잔잔한 종료도 정상 판정(사용자 버그, 2026-11-29 실측).
     """
     issues: list[str] = []
     if not all(a <= b for a, b in zip(stamps, stamps[1:])):
         issues.append("타임스탬프 역순")
+    if not silence_class:
+        return issues
     # 시작 기준과 갭 한도를 일부러 공유 — B안 계약(정각 600초까지 허용, 갭 검사의 >와 정렬)
     if _stamp_seconds(stamps[0]) > MAX_GAP_SEC:
         issues.append(
@@ -311,8 +319,18 @@ def _stamp_issues(stamps: list[tuple[int, int, int]], duration_sec: float | None
     return issues
 
 
-def verify_transcript(txt: Path, video_stem: str, duration_sec: float | None) -> VerifyResult:
-    """완성본 txt의 무결성을 검사한다 — 설계 §7의 7항목(읽기/헤더/푸터/역순/시작/커버리지/갭 + part 잔존)."""
+def verify_transcript(
+    txt: Path,
+    video_stem: str,
+    duration_sec: float | None,
+    audio_complete: bool = False,
+) -> VerifyResult:
+    """완성본 txt의 무결성을 검사한다 — 설계 §7의 7항목(읽기/헤더/푸터/역순/시작/커버리지/갭 + part 잔존).
+
+    audio_complete=True는 "추출이 손상 패킷 스킵 없이 온전히 완료됨"이 확인된 경우 —
+    이때만 무음 휴리스틱(시작·커버리지·갭)을 생략한다. False(유실·미확인 기존 파일)는
+    엄격 유지 — FAIL 시 재드롭 재변환으로 자가 치유된다.
+    """
     issues: list[str] = []
     if txt.with_suffix(".txt.part").exists():
         issues.append(".txt.part 잔존 — 완성 계약 위반")
@@ -331,7 +349,7 @@ def verify_transcript(txt: Path, video_stem: str, duration_sec: float | None) ->
         if duration_sec is not None and duration_sec >= 60:
             issues.append("세그먼트 없음 — 음성 미검출 또는 오디오 유실 (커버리지 판정 불가)")
     else:
-        issues.extend(_stamp_issues(stamps, duration_sec))
+        issues.extend(_stamp_issues(stamps, duration_sec, silence_class=not audio_complete))
     return VerifyResult(not issues, issues)
 
 

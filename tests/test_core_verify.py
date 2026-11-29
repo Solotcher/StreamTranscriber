@@ -126,3 +126,13 @@ def test_start_boundary_at_gap_limit(tmp_path):
     beyond = make_txt(tmp_path, [601.0, 900.0], duration=900.0)
     r = verify_transcript(beyond, "clip", 900.0)
     assert not r.ok and any("시작" in i for i in r.issues)
+
+
+def test_silence_class_checks_gated_by_audio_integrity(tmp_path):
+    """사용자 버그 A안 — 확인된 무손실이면 긴 무음(갭·짧은 꼬리)은 FAIL이 아니다. 유실·미확인은 엄격."""
+    # 767초 갭(1:19:59→1:32:46) + 커버리지 부족 재현 — 11-29 실측 사례의 축소판
+    txt = make_txt(tmp_path, [4799.0, 5566.0, 13653.0], duration=14054.0)
+    ok = verify_transcript(txt, "clip", 14054.0, audio_complete=True)
+    assert ok.ok  # 무손실 확인 → 갭·커버리지·시작 검사 생략
+    strict = verify_transcript(txt, "clip", 14054.0)  # 기본 False = 미확인(기존 파일 등)
+    assert not strict.ok  # 엄격 유지 → 자가 치유(재변환) 경로 보존
