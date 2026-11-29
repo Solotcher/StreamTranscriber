@@ -24,7 +24,7 @@ def patch_happy_engine(monkeypatch, tmp_path, segments):
 
     def fake_extract(video, out_wav):
         out_wav.write_bytes(b"RIFF")
-        return 10.0
+        return 10.0, True
 
     def fake_download(url, dest, expected_size, on_progress=None, cancel_event=None, fetcher=None):
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -115,7 +115,7 @@ def test_corrupt_json_becomes_vulkan_error(tmp_path, monkeypatch):
             fh.write("{not json")
         return prefix + ".json"
 
-    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w: 10.0)
+    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w: (10.0, True))
     monkeypatch.setattr(eng, "download_model", lambda *a, **k: None)
     monkeypatch.setattr(eng, "run_whisper_cli", fake_run_corrupt)
     with pytest.raises(eng.VulkanTranscribeError):
@@ -176,7 +176,7 @@ def test_invalid_utf8_json_completes_with_replacement(tmp_path, monkeypatch):
             fh.write(payload)
         return prefix + ".json"
 
-    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w: 10.0)
+    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w: (10.0, True))
     monkeypatch.setattr(eng, "download_model", lambda *a, **k: None)
     monkeypatch.setattr(eng, "run_whisper_cli", fake_run_invalid_utf8)
     video = make_video(tmp_path)

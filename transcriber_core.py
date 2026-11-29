@@ -373,6 +373,7 @@ class TranscribeOutcome:
     duration_sec: float
     cancelled: bool
     subtitle_rows: tuple[tuple[float, float, str], ...] = ()
+    audio_complete: bool = True  # 오디오 무손실(손상 스킵 0건) — CPU 경로는 디코더 오류 시 예외로 실패하므로 완료=무손실
 
 
 ProgressCB = Callable[[float, float, int], None]

@@ -24,8 +24,9 @@ def test_extracts_16k_mono_with_duration(tmp_path):
     src = tmp_path / "src.wav"
     write_stereo_wav(src, seconds=1.0)
     out = tmp_path / "out.wav"
-    duration = extract_audio_to_wav(src, out)
+    duration, complete = extract_audio_to_wav(src, out)
     assert abs(duration - 1.0) < 0.05
+    assert complete is True  # 손상 스킵 없음 = 무결성 확인
     with wave.open(str(out), "rb") as wf:
         assert wf.getframerate() == 16000
         assert wf.getnchannels() == 1
@@ -115,7 +116,45 @@ def test_skips_corrupt_packets(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "av", fake_av)
 
     out = tmp_path / "out.wav"
-    duration = extract_audio_to_wav(tmp_path / "in.wav", out)
+    duration, complete = extract_audio_to_wav(tmp_path / "in.wav", out)
     with wave.open(str(out), "rb") as wf:
         assert wf.getnframes() == 320  # 손상 앞뒤 정상 패킷 2개(160×2)만 기록
     assert abs(duration - 320 / 16000) < 1e-6
+    assert complete is False  # 손상 스킵 1건 → 무결성 False
+
+
+def test_reports_audio_integrity(monkeypatch, tmp_path):
+    """무결성 신호 — 손상 스킵 0건이면 True, 스킵이 있으면 False."""
+    import sys
+    import types
+
+    import av as real_av
+    import numpy as np
+
+    class FakeFrame:
+        def __init__(self, value):
+            self._value = value
+
+        def to_ndarray(self):
+            return np.full((1, 160), self._value, dtype=np.int16)
+
+    def make_packet(kind, value):
+        if kind == "corrupt":
+            def decode():
+                raise real_av.error.InvalidDataError(1094995529, "Invalid data", None, None)
+            return types.SimpleNamespace(decode=decode)
+        frame = FakeFrame(value)
+        return types.SimpleNamespace(decode=lambda: iter([frame]))
+
+    fake_av = types.SimpleNamespace()
+    fake_av.error = real_av.error
+    fake_av.AudioResampler = lambda **k: types.SimpleNamespace(resample=lambda f: [f])
+    fake_av.open = lambda path: types.SimpleNamespace(
+        streams=types.SimpleNamespace(audio=[object()]),
+        demux=lambda s: iter([make_packet("good", 1), make_packet("corrupt", None), make_packet("good", 2)]),
+        close=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+
+    duration, complete = extract_audio_to_wav(tmp_path / "in.wav", tmp_path / "out.wav")
+    assert complete is False  # 손상 스킵 1건 → 유실 있음

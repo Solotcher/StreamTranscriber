@@ -366,7 +366,7 @@ def transcribe_video_gpu(
     work_dir = Path(tempfile.mkdtemp(prefix="st-gpu-"))
     try:
         wav_path = work_dir / "audio.wav"
-        duration_sec = extract_audio_to_wav(video, wav_path)
+        duration_sec, audio_complete = extract_audio_to_wav(video, wav_path)
 
         gguf_filename, gguf_size = GGUF_MODEL_MAP[model_id]  # 미등록 id는 ValueError
         model_path = models_cache_dir() / gguf_filename
@@ -403,7 +403,8 @@ def transcribe_video_gpu(
             fh.write(build_footer(len(segments), elapsed))
         partial.replace(transcript_path_for(video))
         return TranscribeOutcome(
-            len(segments), elapsed, duration_sec, False, subtitle_rows=tuple(segments)
+            len(segments), elapsed, duration_sec, False, subtitle_rows=tuple(segments),
+            audio_complete=audio_complete,
         )
     except VulkanCancelledError:
         return _write_cancelled_part(partial, video, model_id, language,
@@ -435,9 +436,10 @@ def _write_cancelled_part(
     return TranscribeOutcome(0, elapsed, duration_sec, True)
 
 
-def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
-    """미디어 전 구간의 오디오를 16kHz 모노 s16 WAV로 추출한다 — 반환값은 오디오 길이(초).
+def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, bool]:
+    """미디어 전 구간의 오디오를 16kHz 모노 s16 WAV로 추출한다 — 반환값은 (오디오 길이(초), 무결성).
 
+    무결성은 손상 패킷 스킵 없이 완료되면 True — 검증이 무음 휴리스틱을 신뢰할지 결정한다.
     whisper-cli는 공식 빌드 기준 flac/mp3/ogg/wav만 디코딩하므로(스파이크 실증) PyAV가
     디코딩을 담당한다. 원본 경로(한글·이모지)는 PyAV만 접촉한다 — Review Focus 1.
     디코딩과 동시에 스트리밍 기록한다 — 6시간 오디오도 RAM에 축적되지 않는다(감사 Should).
@@ -450,6 +452,7 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
         audio_stream = container.streams.audio[0]
         resampler = av.AudioResampler(format="s16", layout="mono", rate=_WAV_TARGET_RATE)
         total_samples = 0
+        skipped = 0
         with wave.open(str(out_wav), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -461,6 +464,7 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
                     # 녹화 비정상 종료 등으로 손상된 패킷 — 건너뛰고 계속한다.
                     # 2026-11-27 실증: 4시간 26분 녹화물의 마지막 패킷 1개 손상으로
                     # 전사 전체가 중단된 사례(정상 구간은 100% 디코드됨).
+                    skipped += 1
                     continue
                 for frame in frames:
                     for resampled in resampler.resample(frame):
@@ -470,7 +474,7 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> float:
     finally:
         container.close()
 
-    return total_samples / _WAV_TARGET_RATE
+    return total_samples / _WAV_TARGET_RATE, skipped == 0
 
 
 def parse_transcription_json(json_text: str) -> list[tuple[float, float, str]]:

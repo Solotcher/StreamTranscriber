@@ -638,7 +638,8 @@ class TranscriberApp:
             return
         self._write_outcome_subtitles(row, outcome, subtitle_formats)
         result = verify_transcript(
-            transcript_path_for(row.video), row.video.stem, outcome.duration_sec
+            transcript_path_for(row.video), row.video.stem, outcome.duration_sec,
+            audio_complete=outcome.audio_complete,
         )
         if result.ok:
             self.failed_stems.discard(row.video.stem)
