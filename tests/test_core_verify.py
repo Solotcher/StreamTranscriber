@@ -136,3 +136,10 @@ def test_silence_class_checks_gated_by_audio_integrity(tmp_path):
     assert ok.ok  # 무손실 확인 → 갭·커버리지·시작 검사 생략
     strict = verify_transcript(txt, "clip", 14054.0)  # 기본 False = 미확인(기존 파일 등)
     assert not strict.ok  # 엄격 유지 → 자가 치유(재변환) 경로 보존
+
+
+def test_lenient_mode_still_enforces_ordering(tmp_path):
+    """리뷰 Minor 4 — 구조 검사(역순)는 게이팅과 무관: audio_complete=True여도 역순은 FAIL."""
+    txt = make_txt(tmp_path, [100.0, 50.0, 200.0], duration=1000.0)
+    r = verify_transcript(txt, "clip", 1000.0, audio_complete=True)
+    assert not r.ok and any("역순" in i for i in r.issues)

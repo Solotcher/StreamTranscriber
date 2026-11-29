@@ -156,5 +156,5 @@ def test_reports_audio_integrity(monkeypatch, tmp_path):
     )
     monkeypatch.setitem(sys.modules, "av", fake_av)
 
-    duration, complete = extract_audio_to_wav(tmp_path / "in.wav", tmp_path / "out.wav")
+    _duration, complete = extract_audio_to_wav(tmp_path / "in.wav", tmp_path / "out.wav")
     assert complete is False  # 손상 스킵 1건 → 유실 있음
