@@ -58,7 +58,7 @@ def test_build_cli_args_exact_flags():
     assert args[:2] == ["-m", r"C:\m\ggml-large-v3-q5_0.bin"]
     assert args[2:4] == ["-f", r"C:\t\audio.wav"]
     assert args[4:10] == ["-l", "ko", "-bs", "5", "-mc", "0"]
-    assert "--vad" not in args and "-vm" not in args  # 유실 원인 제거
+    assert "--vad" not in args and "-vm" not in args and "--vad-model" not in args  # 유실 원인 제거
     assert args[args.index("-of") + 1] == r"C:\t\out"
     assert "-pp" in args and "-oj" in args
 

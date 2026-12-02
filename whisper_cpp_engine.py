@@ -60,7 +60,7 @@ def gguf_url(filename: str) -> str:
 
 
 class ModelDownloadError(RuntimeError):
-    """GGUF/VAD 모델 다운로드 실패 — 취소·네트워크·크기 불일치를 포괄한다."""
+    """GGUF 모델 다운로드 실패 — 취소·네트워크·크기 불일치를 포괄한다."""
 
 
 def download_model(
