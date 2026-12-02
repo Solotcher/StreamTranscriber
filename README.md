@@ -28,7 +28,7 @@ MP4 방송 녹화를 faster-whisper(large-v3)로 한글 타임스탬프 대화 �
 ## GPU 가속 (whisper.cpp Vulkan)
 
 - AMD·NVIDIA·Intel 그래픽카드를 Vulkan으로 사용 (AMD RX 7600 실측: 6시간 방송 약 2시간 30분 → **약 45분**)
-- GPU 경로 첫 실행 시 large-v3 GGUF 모델(약 1.08GB)과 VAD 모델을 `~\.cache\stream-transcriber\`에 자동 다운로드 — 이후 캐시 재사용
+- GPU 경로 첫 실행 시 large-v3 GGUF 모델(약 1.08GB)을 `~\.cache\stream-transcriber\`에 자동 다운로드 — 이후 캐시 재사용
 - `자동(기본)`은 GPU 실행이 실패하면 해당 파일부터 CPU로 조용히 계속합니다 (로그에 기록)
 - `GPU(Vulkan)`을 강제 선택하면 GPU 오류 시 해당 파일만 실패 처리됩니다 — CPU로 돌리려면 장치를 바꾸세요
 - 취소는 GPU 경로에서 즉시 강제 종료됩니다 (CPU 경로와 달리 세그먼트 경계 대기 없음, .txt는 생성되지 않음)

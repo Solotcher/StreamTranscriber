@@ -36,16 +36,14 @@ GGUF_MODEL_MAP: dict[str, tuple[str, int]] = {
     "small": ("ggml-small-q5_1.bin", 190085487),
 }
 
-# silero VAD — whisper.cpp 공식 VAD 다운로더(models/download-vad-model.sh v1.9.5)와 동일 원본
-VAD_MODEL_FILENAME: str = "ggml-silero-v5.1.2.bin"
-VAD_MODEL_URL: str = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"
-VAD_MODEL_SIZE: int = 885098  # HEAD 실측 2026-11-08
+# silero VAD — 2026-12-02 제거: 노래·비트 구간을 게이트해 대화 유실(장부 참조).
+# 캐시에 남은 ggml-silero-v5.1.2.bin은 무해한 잔존 파일이다.
 
 _GGUF_BASE_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
 
 
 def models_cache_dir() -> Path:
-    """GGUF·VAD 모델 캐시 디렉터리 — HF 캐시(CT2용)와 형식이 달라 분리 보관한다."""
+    """GGUF 모델 캐시 디렉터리 — HF 캐시(CT2용)와 형식이 달라 분리 보관한다."""
     return Path.home() / ".cache" / "stream-transcriber"
 
 
@@ -54,11 +52,6 @@ def gguf_path_for(model_id: str) -> Path:
     if model_id not in GGUF_MODEL_MAP:
         raise ValueError(f"GPU 미지원 모델 id: {model_id}")
     return models_cache_dir() / GGUF_MODEL_MAP[model_id][0]
-
-
-def vad_model_path() -> Path:
-    """silero VAD 모델의 캐시 경로."""
-    return models_cache_dir() / VAD_MODEL_FILENAME
 
 
 def gguf_url(filename: str) -> str:
@@ -166,15 +159,19 @@ class VulkanCancelledError(RuntimeError):
     """사용자 취소로 whisper-cli를 종료했다 — 호출부는 cancelled 결과로 변환한다."""
 
 
-def build_cli_args(model: Path, wav: Path, out_prefix: Path, vad_model: Path) -> list[str]:
-    """whisper-cli 인자 — faster-whisper 고정값과의 대응은 스펙 §6 (ko/beam5/no-context/VAD)."""
+def build_cli_args(model: Path, wav: Path, out_prefix: Path) -> list[str]:
+    """whisper-cli 인자 — ko/beam5/no-context(스펙 §6). VAD는 제거(2026-12-02).
+
+    silero VAD v5.1.2가 노래·캐릭터 비트 구간을 비음성으로 게이트해 대화를 유실했다
+    (실측: VAD켬 3구간 0세그먼트 vs VAD끔 19·10·1세그먼트, "몰라! 병원 알아서 갈게!" 유실).
+    트레이드오프: BGM 가사 혼입 증가는 수용한다(사용자 결정).
+    """
     return [
         "-m", str(model),
         "-f", str(wav),
         "-l", "ko",
         "-bs", "5",
         "-mc", "0",
-        "--vad", "-vm", str(vad_model),
         "-pp",
         "-oj",
         "-of", str(out_prefix),
@@ -372,8 +369,6 @@ def transcribe_video_gpu(
         model_path = models_cache_dir() / gguf_filename
         _ensure_model(model_path, gguf_url(gguf_filename), gguf_size,
                       f"모델({model_id})", log, cancel_event)
-        _ensure_model(vad_model_path(), VAD_MODEL_URL, VAD_MODEL_SIZE,
-                      "VAD 모델", log, cancel_event)
 
         out_prefix = work_dir / "out"
 
@@ -383,7 +378,7 @@ def transcribe_video_gpu(
 
         json_path = Path(run_whisper_cli(
             cli_path,
-            build_cli_args(model_path, wav_path, out_prefix, vad_model_path()),
+            build_cli_args(model_path, wav_path, out_prefix),
             on_progress=_on_cli_progress,
             cancel_event=cancel_event,
         ))
