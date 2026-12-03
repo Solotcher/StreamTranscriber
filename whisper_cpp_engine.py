@@ -29,10 +29,11 @@ from transcriber_core import (
     transcript_path_for,
 )
 
-# 모델 id → (GGUF 파일명, 정확한 바이트 크기 — HF API 실측 2026-11-08)
-# large-v3: ggerganov/whisper.cpp q5_0 / small: q5_1 (small에는 q5_0 변형이 없다)
+# 모델 id → (GGUF 파일명, 정확한 바이트 크기 — HF tree API 실측)
+# large-v3: f16(무손실) — q5_0 대비 노래 구간 환각 루프 제거·가사 복원 개선 실측(2026-12-04 A/B), 속도 ~15% 손해는 수용
+# small: q5_1 (small에는 q5_0 변형이 없다)
 GGUF_MODEL_MAP: dict[str, tuple[str, int]] = {
-    "large-v3": ("ggml-large-v3-q5_0.bin", 1081140203),
+    "large-v3": ("ggml-large-v3.bin", 3095033483),
     "small": ("ggml-small-q5_1.bin", 190085487),
 }
 

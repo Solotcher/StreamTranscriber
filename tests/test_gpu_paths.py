@@ -10,10 +10,10 @@ from whisper_cpp_engine import (
 )
 
 
-def test_large_v3_maps_to_q5_0_with_measured_size():
+def test_large_v3_maps_to_f16_with_measured_size():
     filename, size = GGUF_MODEL_MAP["large-v3"]
-    assert filename == "ggml-large-v3-q5_0.bin"
-    assert size == 1081140203
+    assert filename == "ggml-large-v3.bin"
+    assert size == 3095033483
 
 
 def test_small_maps_to_q5_1_with_measured_size():
@@ -30,7 +30,7 @@ def test_unknown_model_id_raises():
 def test_paths_live_in_user_cache(tmp_path, monkeypatch):
     monkeypatch.setattr("whisper_cpp_engine.Path.home", lambda: tmp_path)
     assert models_cache_dir() == tmp_path / ".cache" / "stream-transcriber"
-    assert gguf_path_for("large-v3") == models_cache_dir() / "ggml-large-v3-q5_0.bin"
+    assert gguf_path_for("large-v3") == models_cache_dir() / "ggml-large-v3.bin"
 
 
 def test_urls_match_huggingface_layout():
