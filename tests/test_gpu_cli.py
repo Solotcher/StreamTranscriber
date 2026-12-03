@@ -52,10 +52,10 @@ def make_factory(stderr_lines=None, returncode=0, writes_json=False, json_path=N
 def test_build_cli_args_exact_flags():
     """2026-12-02 — silero VAD가 노래·캐릭터 비트 구간을 게이트해 대화를 유실(실측) → VAD 제거."""
     args = build_cli_args(
-        model=r"C:\m\ggml-large-v3-q5_0.bin", wav=r"C:\t\audio.wav",
+        model=r"C:\m\ggml-large-v3.bin", wav=r"C:\t\audio.wav",
         out_prefix=r"C:\t\out",
     )
-    assert args[:2] == ["-m", r"C:\m\ggml-large-v3-q5_0.bin"]
+    assert args[:2] == ["-m", r"C:\m\ggml-large-v3.bin"]
     assert args[2:4] == ["-f", r"C:\t\audio.wav"]
     assert args[4:10] == ["-l", "ko", "-bs", "5", "-mc", "0"]
     assert "--vad" not in args and "-vm" not in args and "--vad-model" not in args  # 유실 원인 제거

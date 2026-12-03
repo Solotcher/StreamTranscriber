@@ -38,7 +38,7 @@ GGUF_MODEL_MAP: dict[str, tuple[str, int]] = {
 }
 
 # silero VAD — 2026-12-02 제거: 노래·비트 구간을 게이트해 대화 유실(장부 참조).
-# 캐시에 남은 ggml-silero-v5.1.2.bin은 무해한 잔존 파일이다.
+# 캐시에 남은 ggml-silero-v5.1.2.bin·ggml-large-v3-q5_0.bin은 무해한 잔존 파일이다(수동 삭제 가능).
 
 _GGUF_BASE_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
 
