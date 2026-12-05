@@ -56,6 +56,14 @@ def test_model_id_for_known_display_names():
     assert model_id_for("small (빠름)") == "small"
 
 
+def test_default_model_is_fast_q5_0():
+    """리뷰 Important — 기본 모델 회귀 핀: 빠른 q5_0이 기본(전사 시간 불만 해소 계약)."""
+    from transcriber_core import MODEL_CHOICES, TranscribeConfig
+
+    assert MODEL_CHOICES[0] == ("large-v3 (빠름)", "large-v3-q5_0")
+    assert TranscribeConfig().model_id == "large-v3-q5_0"
+
+
 def test_load_model_maps_quant_ids_to_base(monkeypatch):
     """CPU 경로 — 양자화 id(q5_0/f16)도 faster-whisper base 모델로 로드되어야 한다(결과 동일)."""
     import sys
@@ -74,6 +82,8 @@ def test_load_model_maps_quant_ids_to_base(monkeypatch):
     monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
     load_model(TranscribeConfig(model_id="large-v3-q5_0"))
     assert captured["model_id"] == "large-v3"  # 양자화 id → base 매핑
+    load_model(TranscribeConfig(model_id="large-v3-f16"))
+    assert captured["model_id"] == "large-v3"  # f16도 동일 base
     load_model(TranscribeConfig(model_id="small"))
     assert captured["model_id"] == "small"  # 기존 id 무변경
 
