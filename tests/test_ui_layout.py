@@ -54,7 +54,7 @@ def test_app_layout_matches_studio_spec():
         app = gui_app.TranscriberApp(root)
         assert app.tree["columns"] == ("name", "status", "progress")
         assert app.clear_btn and app.theme_btn and app.remove_btn
-        assert app.hint_label.cget("text") == "드래그 앤 드롭 지원 · 모델 캐시: large-v3 · small"
+        assert app.hint_label.cget("text") == "드래그 앤 드롭 지원 · 모델 캐시: large-v3 (빠름/고품질) · small"
         assert set(app.card_count_labels) == {"pending", "running", "done"}
         assert app.log_summary_label.cget("text").startswith("로그:")
     finally:

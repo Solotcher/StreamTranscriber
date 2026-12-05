@@ -275,7 +275,7 @@ class TranscriberApp:
         self.smi_check = ttk.Checkbutton(row2, text="SMI", variable=self.smi_var)
         self.smi_check.pack(side="left", padx=(8, 0))
         self.hint_label = ttk.Label(
-            row2, text="드래그 앤 드롭 지원 · 모델 캐시: large-v3 · small"
+            row2, text="드래그 앤 드롭 지원 · 모델 캐시: large-v3 (빠름/고품질) · small"
         )
         self.hint_label.pack(side="right")
 

@@ -49,7 +49,7 @@ def patch_happy_engine(monkeypatch, tmp_path, segments):
 def test_happy_path_writes_same_format_txt(tmp_path, monkeypatch):
     patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕"), (1.0, "반가워")])
     video = make_video(tmp_path)
-    outcome = transcribe_video_gpu(video, "large-v3", "ko", "cli")
+    outcome = transcribe_video_gpu(video, "large-v3-q5_0", "ko", "cli")
     assert isinstance(outcome, TranscribeOutcome) and not outcome.cancelled
     assert outcome.segment_count == 2
     txt = transcript_path_for(video)
@@ -72,7 +72,7 @@ def test_cancel_leaves_part_and_no_txt(tmp_path, monkeypatch):
 
     monkeypatch.setattr(eng, "run_whisper_cli", fake_run_cancel)
     video = make_video(tmp_path)
-    outcome = transcribe_video_gpu(video, "large-v3", "ko", "cli")
+    outcome = transcribe_video_gpu(video, "large-v3-q5_0", "ko", "cli")
     assert outcome.cancelled
     assert partial_path_for(video).exists()
     assert not transcript_path_for(video).exists()
@@ -88,7 +88,7 @@ def test_engine_error_propagates(tmp_path, monkeypatch):
 
     monkeypatch.setattr(eng, "run_whisper_cli", fake_run_fail)
     with pytest.raises(eng.VulkanTranscribeError):
-        transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
+        transcribe_video_gpu(make_video(tmp_path), "large-v3-q5_0", "ko", "cli")
 
 
 def test_download_failure_becomes_vulkan_error_for_auto_fallback(tmp_path, monkeypatch):
@@ -102,7 +102,7 @@ def test_download_failure_becomes_vulkan_error_for_auto_fallback(tmp_path, monke
 
     monkeypatch.setattr(eng, "download_model", fake_download_fail)
     with pytest.raises(eng.VulkanTranscribeError, match="다운로드 크기 불일치"):
-        transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
+        transcribe_video_gpu(make_video(tmp_path), "large-v3-q5_0", "ko", "cli")
 
 
 def test_corrupt_json_becomes_vulkan_error(tmp_path, monkeypatch):
@@ -119,7 +119,7 @@ def test_corrupt_json_becomes_vulkan_error(tmp_path, monkeypatch):
     monkeypatch.setattr(eng, "download_model", lambda *a, **k: None)
     monkeypatch.setattr(eng, "run_whisper_cli", fake_run_corrupt)
     with pytest.raises(eng.VulkanTranscribeError):
-        transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
+        transcribe_video_gpu(make_video(tmp_path), "large-v3-q5_0", "ko", "cli")
 
 
 def test_popen_oserror_becomes_vulkan_error(tmp_path):
@@ -148,7 +148,7 @@ def test_cancel_during_download_reports_cancelled(tmp_path, monkeypatch):
 
     monkeypatch.setattr(eng, "download_model", fake_download_cancel)
     video = make_video(tmp_path)
-    outcome = transcribe_video_gpu(video, "large-v3", "ko", "cli", cancel_event=cancel)
+    outcome = transcribe_video_gpu(video, "large-v3-q5_0", "ko", "cli", cancel_event=cancel)
     assert outcome.cancelled
     assert partial_path_for(video).exists()
     assert not transcript_path_for(video).exists()
@@ -180,7 +180,7 @@ def test_invalid_utf8_json_completes_with_replacement(tmp_path, monkeypatch):
     monkeypatch.setattr(eng, "download_model", lambda *a, **k: None)
     monkeypatch.setattr(eng, "run_whisper_cli", fake_run_invalid_utf8)
     video = make_video(tmp_path)
-    outcome = transcribe_video_gpu(video, "large-v3", "ko", "cli")
+    outcome = transcribe_video_gpu(video, "large-v3-q5_0", "ko", "cli")
     assert not outcome.cancelled
     assert outcome.segment_count == 2
     txt = transcript_path_for(video)
@@ -270,7 +270,7 @@ def test_temp_wav_is_cleaned_up(tmp_path, monkeypatch):
 
     # extract는 stub이므로 실제 임시 디렉터리 정리 검증은 work_dir 후보 폴더 스캔으로 대신한다
     monkeypatch.setattr(eng, "extract_audio_to_wav", spy_extract)
-    transcribe_video_gpu(make_video(tmp_path), "large-v3", "ko", "cli")
+    transcribe_video_gpu(make_video(tmp_path), "large-v3-q5_0", "ko", "cli")
     # st-gpu- 접두 임시 디렉터리가 남아 있지 않아야 한다
     import tempfile
     leftovers = [

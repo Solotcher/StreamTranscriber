@@ -56,6 +56,28 @@ def test_model_id_for_known_display_names():
     assert model_id_for("small (빠름)") == "small"
 
 
+def test_load_model_maps_quant_ids_to_base(monkeypatch):
+    """CPU 경로 — 양자화 id(q5_0/f16)도 faster-whisper base 모델로 로드되어야 한다(결과 동일)."""
+    import sys
+    import types
+
+    from transcriber_core import TranscribeConfig, load_model
+
+    captured = {}
+    fake_fw = types.ModuleType("faster_whisper")
+
+    class FakeWhisperModel:
+        def __init__(self, model_id, **kw):
+            captured["model_id"] = model_id
+
+    fake_fw.WhisperModel = FakeWhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    load_model(TranscribeConfig(model_id="large-v3-q5_0"))
+    assert captured["model_id"] == "large-v3"  # 양자화 id → base 매핑
+    load_model(TranscribeConfig(model_id="small"))
+    assert captured["model_id"] == "small"  # 기존 id 무변경
+
+
 def test_model_id_for_unknown_display_raises():
     import pytest
 

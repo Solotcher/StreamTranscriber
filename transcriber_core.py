@@ -451,8 +451,10 @@ def load_model(config: TranscribeConfig):
         from faster_whisper import WhisperModel
     except ImportError as exc:
         raise SystemExit("faster-whisper가 설치되어 있지 않습니다: pip install -r requirements.txt") from exc
+    # GPU 전용 양자화 id(q5_0/f16)는 faster-whisper에 존재하지 않는다 — CPU는 동일 base 모델로 로드(결과 동일)
+    fw_model_id = {"large-v3-q5_0": "large-v3", "large-v3-f16": "large-v3"}.get(config.model_id, config.model_id)
     return WhisperModel(
-        config.model_id,
+        fw_model_id,
         device="cpu",
         compute_type=config.compute_type,
         cpu_threads=config.cpu_threads or os.cpu_count() or 4,
