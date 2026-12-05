@@ -30,10 +30,12 @@ from transcriber_core import (
 )
 
 # 모델 id → (GGUF 파일명, 정확한 바이트 크기 — HF tree API 실측)
-# large-v3: f16(무손실) — q5_0 대비 노래 구간 환각 루프 제거·가사 복원 개선 실측(2026-12-04 A/B), 속도 ~15% 손해는 수용
+# large-v3-q5_0: 빠름(기본) — 2026-12-04 A/B에서 말 구간 양호, f16 대비 ~15% 빠름(사용자: 전사 시간 불만)
+# large-v3-f16: 고품질 — 노래 구간 환각 루프 제거·가사 복원 개선(2026-12-04 A/B)
 # small: q5_1 (small에는 q5_0 변형이 없다)
 GGUF_MODEL_MAP: dict[str, tuple[str, int]] = {
-    "large-v3": ("ggml-large-v3.bin", 3095033483),
+    "large-v3-q5_0": ("ggml-large-v3-q5_0.bin", 1081140203),
+    "large-v3-f16": ("ggml-large-v3.bin", 3095033483),
     "small": ("ggml-small-q5_1.bin", 190085487),
 }
 

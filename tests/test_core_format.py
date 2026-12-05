@@ -51,7 +51,8 @@ def test_build_footer_counts_and_elapsed():
 
 
 def test_model_id_for_known_display_names():
-    assert model_id_for("large-v3 (고품질)") == "large-v3"
+    assert model_id_for("large-v3 (빠름)") == "large-v3-q5_0"
+    assert model_id_for("large-v3 (고품질)") == "large-v3-f16"
     assert model_id_for("small (빠름)") == "small"
 
 

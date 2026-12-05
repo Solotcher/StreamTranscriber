@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import TextIO
 
 MODEL_CHOICES: tuple[tuple[str, str], ...] = (
-    ("large-v3 (고품질)", "large-v3"),
+    ("large-v3 (빠름)", "large-v3-q5_0"),
+    ("large-v3 (고품질)", "large-v3-f16"),
     ("small (빠름)", "small"),
 )
 
@@ -357,7 +358,7 @@ def verify_transcript(
 class TranscribeConfig:
     """전사 옵션 묶음 — 검증된 파이프라인의 고정값(품질 동일성 계약)이 기본값이다."""
 
-    model_id: str = "large-v3"
+    model_id: str = "large-v3-q5_0"
     language: str = "ko"
     compute_type: str = "int8"
     beam_size: int = 5
