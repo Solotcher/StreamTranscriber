@@ -7,3 +7,5 @@ __pycache__/
 graphify-out/
 *.spec
 native/
+.omc/
+logs/
