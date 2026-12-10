@@ -2,10 +2,6 @@
 
 MP4 방송 녹화를 faster-whisper(large-v3)로 한글 타임스탬프 대화 스크립트 TXT로 변환하는 Windows 데스크톱 앱.
 
-- 설계: `docs/superpowers/specs/2026-11-05-gui-transcriber-design.md`
-- 구현 계획: `docs/superpowers/plans/2026-11-05-gui-transcriber.md`
-- UI 리디자인(안3 스튜디오): `docs/superpowers/specs/2026-11-12-gui-redesign-design.md` / 계획 `docs/superpowers/plans/2026-11-12-gui-redesign.md`
-
 ## 사용법
 
 1. `dist\StreamTranscriber.exe` 더블클릭 (Python 설치 불요)
