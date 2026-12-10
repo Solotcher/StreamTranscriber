@@ -81,3 +81,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 .venv\Scripts\python.exe -m pytest tests/     # core + engine tests
 .venv\Scripts\python.exe gui_app.py           # run in dev mode
 ```
+
+## Built with AI
+
+This entire project — code, tests, docs, debugging, and code reviews — was developed with an AI coding agent:
+
+- **Model**: [GLM-5.3-Flash](https://z.ai) by Z.ai — used in every recorded session (70+ work items, 2026-11-05 → 2026-12-11), including the AI code reviews before each merge
+- **Harness**: [OpenCode](https://opencode.ai) running a spec-driven, test-driven workflow — design doc → implementation plan → TDD (watch each test fail first) → fresh-context AI code review before every merge
+- **Human role**: requirements, prioritization, real-world testing hardware (AMD RX 7600), and final acceptance of every cycle
+
+All changes are covered by the automated test suite (159+ tests), and the full development log — including failed experiments and their diagnoses — is kept locally.
