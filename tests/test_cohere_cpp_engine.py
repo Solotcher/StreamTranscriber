@@ -1,0 +1,209 @@
+import json
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+
+import cohere_cpp_engine as engine
+from cohere_cpp_engine import CohereEngineError, parse_cohere_output
+
+
+VULKAN_LOG = "[info] cohere_v2: using vulkan backend: Vulkan0\n"
+
+
+def response(wav, **changes):
+    row = {
+        "file": str(wav),
+        "text": "한국어",
+        "segments": [{"t0_ms": 120, "t1_ms": 1340, "text": "한국어"}],
+    }
+    row.update(changes)
+    return '{"type":"batch_header","load_ms":1.0}\r\n' + json.dumps(row, ensure_ascii=False) + "\r\n"
+
+
+def test_jsonl_converts_milliseconds_for_unicode_path(tmp_path):
+    wav = tmp_path / "한글 경로.wav"
+    assert parse_cohere_output(response(wav), VULKAN_LOG, wav, 2) == (
+        "한국어", ((0.12, 1.34, "한국어"),)
+    )
+
+
+def test_accepts_exact_duration(tmp_path):
+    wav = tmp_path / "한글 경로.wav"
+    stdout = response(wav, segments=[
+        {"t0_ms": 0, "t1_ms": 2010, "text": "한국어"},
+    ])
+    assert parse_cohere_output(stdout, VULKAN_LOG, wav, 2.010)[1] == ((0, 2.010, "한국어"),)
+
+
+def test_accepts_cli_relative_filename(tmp_path):
+    wav = tmp_path / "한글 경로.wav"
+    assert parse_cohere_output(response(wav, file=wav.name), VULKAN_LOG, wav, 2)[0] == "한국어"
+
+
+@pytest.mark.parametrize("stderr", [
+    "",
+    "[info] cohere_v2: using cpu backend: CPU\n",
+    "[debug] Found Vulkan0\n",
+    VULKAN_LOG + "[info] cohere_v2: using cpu backend: CPU\n",
+])
+def test_rejects_unconfirmed_vulkan(tmp_path, stderr):
+    wav = tmp_path / "in.wav"
+    with pytest.raises(CohereEngineError, match="Vulkan"):
+        parse_cohere_output(response(wav), stderr, wav, 2)
+
+
+@pytest.mark.parametrize("changes", [
+    {"file": "other.wav"}, {"error": "output truncated"}, {"text": " "},
+    {"segments": []}, {"segments": [None]},
+    {"segments": [{"t0_ms": -1, "t1_ms": 5, "text": "발화"}]},
+    {"segments": [{"t0_ms": 6, "t1_ms": 5, "text": "발화"}]},
+    {"segments": [{"t0_ms": 0, "t1_ms": 2001, "text": "발화"}]},
+    {"segments": [{"t0_ms": True, "t1_ms": 10, "text": "발화"}]},
+    {"segments": [{"t0_ms": 0, "t1_ms": float("nan"), "text": "발화"}]},
+    {"segments": [{"t0_ms": 0, "t1_ms": 10, "text": " "}]},
+    {"segments": [{"t0_ms": 100, "t1_ms": 200, "text": "앞"},
+                  {"t0_ms": 50, "t1_ms": 90, "text": "뒤"}]},
+])
+def test_rejects_invalid_result(tmp_path, changes):
+    wav = tmp_path / "in.wav"
+    with pytest.raises(CohereEngineError):
+        parse_cohere_output(response(wav, **changes), VULKAN_LOG, wav, 2)
+
+
+@pytest.mark.parametrize("transform", [
+    lambda stdout: stdout + stdout.splitlines()[1],
+    lambda stdout: stdout.splitlines()[0] + "\n{broken",
+    lambda stdout: stdout.splitlines()[1],
+    lambda stdout: stdout.replace('"load_ms":1.0', '"load_ms":1.0,"error":"failed"'),
+    lambda stdout: stdout.replace('"load_ms":1.0', '"load_ms":NaN'),
+    lambda stdout: stdout.replace('"file":', '"type":"batch_header","file":'),
+])
+def test_requires_one_header_and_one_row(tmp_path, transform):
+    wav = tmp_path / "in.wav"
+    with pytest.raises(CohereEngineError):
+        parse_cohere_output(transform(response(wav)), VULKAN_LOG, wav, 2)
+
+
+@pytest.fixture
+def media(tmp_path):
+    paths = tuple(tmp_path / name for name in ("한글 방송.mp4", "model.gguf", "transcribe-cli.exe"))
+    for path in paths:
+        path.touch()
+    return paths
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_missing_model_or_cli_fails_before_extract(monkeypatch, media, missing):
+    media[missing].unlink()
+    monkeypatch.setattr(engine, "extract_audio_to_wav", lambda *_: pytest.fail("unexpected extraction"))
+    with pytest.raises(CohereEngineError):
+        engine.transcribe_video_cohere(*media)
+
+
+def test_preexisting_cancel_skips_extraction(monkeypatch, media):
+    cancel = threading.Event()
+    cancel.set()
+    monkeypatch.setattr(engine, "extract_audio_to_wav", lambda *_: pytest.fail("unexpected extraction"))
+    with pytest.raises(engine.CohereCancelled):
+        engine.transcribe_video_cohere(*media, cancel_event=cancel)
+
+
+def test_cancel_after_extraction_discards_wav(monkeypatch, media):
+    cancel = threading.Event()
+    staged = []
+
+    def extract(_video, wav):
+        wav.touch()
+        staged.append(wav)
+        cancel.set()
+        return 2, True
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: pytest.fail("unexpected process"))
+    with pytest.raises(engine.CohereCancelled):
+        engine.transcribe_video_cohere(*media, cancel_event=cancel)
+    assert len(staged) == 1 and not staged[0].parent.exists()
+
+
+@pytest.mark.parametrize("operation", ["directory", "batch_file"])
+def test_temp_io_errors_follow_adapter_error_contract(monkeypatch, media, operation):
+    def fail(*_args, **_kwargs):
+        raise PermissionError("temporary path not writable")
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", lambda *_: (2.0, True))
+    if operation == "directory":
+        monkeypatch.setattr(engine.tempfile, "TemporaryDirectory", fail)
+    else:
+        monkeypatch.setattr(Path, "write_text", fail)
+    with pytest.raises(CohereEngineError):
+        engine.transcribe_video_cohere(*media)
+
+
+@pytest.mark.parametrize("scenario", ["ok", "cancel", "cancel_on_exit", "timeout", "exit_error"])
+def test_cli_lifecycle_preserves_existing_result(monkeypatch, media, scenario):
+    video, model, cli = media
+    existing = [video.with_suffix(".txt"), video.with_suffix(".srt")]
+    for path in existing:
+        path.write_bytes(b"original")
+    cancel = threading.Event()
+    staged = []
+    lifecycle = []
+    clock = [0.0]
+
+    def extract(_video, wav):
+        wav.touch()
+        staged.append(wav)
+        return 2.0, False
+
+    class Process:
+        returncode = None
+
+        def wait(self, timeout=None):
+            if scenario in {"cancel", "timeout"} and self.returncode is None and timeout is not None:
+                if scenario == "cancel":
+                    cancel.set()
+                else:
+                    clock[0] += 2
+                raise subprocess.TimeoutExpired("test CLI", timeout)
+            if scenario == "cancel_on_exit":
+                cancel.set()
+            if self.returncode is None:
+                self.returncode = 3 if scenario == "exit_error" else 0
+            lifecycle.append("reaped")
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            lifecycle.append("killed")
+            self.returncode = 1
+
+    def popen(argv, *, stdout, stderr, cwd, **_kwargs):
+        assert argv[:8] == [str(cli), "--backend", "vulkan", "-m", str(model), "-l", "ko", "--style"]
+        assert argv[8:11] == ["verbatim", "--timestamps", "segment"]
+        assert argv[-1] == "--batch-jsonl"
+        assert cwd == staged[0].parent
+        assert argv[-2] == "input.list"
+        assert (cwd / argv[-2]).read_text(encoding="utf-8").splitlines() == ["input.wav"]
+        stdout.write(response(staged[0], file="input.wav").encode("utf-8"))
+        stderr.write(VULKAN_LOG.encode("utf-8"))
+        return Process()
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(engine.time, "monotonic", lambda: clock[0])
+    if scenario == "ok":
+        result = engine.transcribe_video_cohere(*media, cancel_event=cancel, timeout_sec=1)
+        assert (result.text, result.segments, result.duration_sec, result.audio_complete) == (
+            "한국어", ((0.12, 1.34, "한국어"),), 2.0, False
+        )
+    else:
+        error = engine.CohereCancelled if scenario.startswith("cancel") else CohereEngineError
+        with pytest.raises(error):
+            engine.transcribe_video_cohere(*media, cancel_event=cancel, timeout_sec=1)
+    assert lifecycle == (["killed", "reaped"] if scenario in {"cancel", "timeout"} else ["reaped"])
+    assert len(staged) == 1 and not staged[0].parent.exists()
+    assert all(path.read_bytes() == b"original" for path in existing)
