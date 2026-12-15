@@ -44,3 +44,21 @@ def test_benchmark_records_failure_without_stopping_other_engine(tmp_path):
     rows = json.loads((checked / "results.json").read_text())["runs"]
     assert result.returncode == 1
     assert [row["verified"] for row in rows] == [False, False, True]
+
+
+def test_benchmark_creates_missing_parent_directory(tmp_path):
+    tool = Path(__file__).resolve().parents[1] / "execution" / "asr_benchmark.py"
+    wav = tmp_path / "input.wav"
+    with wave.open(str(wav), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(32000))
+    jobs = tmp_path / "jobs.json"
+    jobs.write_text(json.dumps({
+        "one": [sys.executable, "-c", "print('  backend: Vulkan0\\nrun: ok')", "{wav}"],
+    }))
+    output = tmp_path / "deep" / "missing" / "leaf"
+    result = subprocess.run(
+        [sys.executable, str(tool), str(wav), str(jobs), str(output)],
+        capture_output=True,
+    )
+    assert (output / "results.json").is_file(), result.stderr.decode()

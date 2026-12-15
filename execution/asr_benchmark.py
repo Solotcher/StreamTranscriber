@@ -56,6 +56,7 @@ def main():
     with wav.open("rb") as fh:
         digest = hashlib.file_digest(fh, "sha256").hexdigest()
     output = args.output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir(exist_ok=False)
     runs = []
     for name, argv in jobs.items():
