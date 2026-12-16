@@ -79,14 +79,18 @@ def test_truncated_chunk_splits_and_recovers(tmp_path, monkeypatch):
 
 
 def test_truncated_unrecoverable_marks_incomplete(tmp_path, monkeypatch):
-    """최소 길이 이하에서도 실패하면 incomplete — 부분 결과는 완성이 아니다."""
+    """최소 길이 이하에서도 실패하면 incomplete — 부분 결과는 완성이 아니다.
+
+    재귀 재분할(P15-07) 도입으로 30·15초 조각은 회수되므로, 이 테스트는
+    최소 청크(10초) 이상 전부가 실패하는 시나리오로 갱신한다.
+    """
     wav = tmp_path / "long.wav"
     make_wav(wav, 130.0)
-    fake_engine(monkeypatch, fail_ranges=[(900000, 1940000)])  # 분할 조각도 실패
+    fake_engine(monkeypatch, fail_ranges=[(160000, 2080000)])  # 10초 초과 전부 실패
     result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
                                         chunk_sec=120.0, overlap_sec=5.0)
     assert result.status == "incomplete" and not result.audio_complete
-    assert result.truncated_chunks == 1
+    assert result.truncated_chunks == 2  # 130초 = 2청크 모두 회수 실패
     assert any("부분 결과 제외" in w for w in result.warnings)
 
 
@@ -215,3 +219,55 @@ def test_merge_six_hour_synthetic_timeline():
     # 역행 없음
     times = [s for s, _, _ in merged]
     assert times == sorted(times)
+
+
+def test_recursive_retry_recovers_deep_truncation(tmp_path, monkeypatch):
+    """P15-07 발견 반영 — 60초 분할에서도 루프가 지속되면 더 깊이 재분할한다.
+
+    120초 청크와 60초 조각에서는 실패, 30초 조각에서 성공하는 엔진 스텁으로
+    depth=2 재귀 회수를 검증한다(현재 구현은 1단계만 시도해 RED).
+    """
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+
+    fake_engine(monkeypatch)
+    real = adapter.transcribe_video_cohere
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        with wave.open(str(video), "rb") as audio:
+            n = audio.getnframes()
+        if n > int(30 * 16000):
+            cancel_event = cancel_event  # noqa — 취소 없음
+            raise adapter.CohereEngineError(
+                "Cohere 전사 오류 또는 입력 파일 불일치 — 엔진 보고: "
+                "output truncated: decode hit the context/generation cap")
+        return real(video, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0, max_depth=3)
+    assert result.status == "ok", [(c.status, c.depth, c.error) for c in result.chunks]
+    assert result.chunks[0].depth == 2  # 120→60→30 두 단계 재분할
+    assert result.truncated_chunks == 0
+
+
+def test_recursive_retry_gives_up_at_min_chunk(tmp_path, monkeypatch):
+    """최소 청크 길이 이하에서도 실패하면 incomplete — 무한 재시도 금지."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+
+    fake_engine(monkeypatch)
+    real = adapter.transcribe_video_cohere
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        with wave.open(str(video), "rb") as audio:
+            n = audio.getnframes()
+        if n > int(5 * 16000):  # 10초(최소) 이상은 전부 실패
+            raise adapter.CohereEngineError(
+                "Cohere 전사 오류 또는 입력 파일 불일치 — 엔진 보고: output truncated")
+        return real(video, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0, max_depth=3)
+    assert result.status == "incomplete" and not result.audio_complete

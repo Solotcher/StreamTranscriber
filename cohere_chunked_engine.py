@@ -154,43 +154,54 @@ def _transcribe_range_with_retry(
     wav: Path, work: Path, first: int, last: int, model: Path, cli: Path, *,
     min_chunk_sec: float, max_depth: int,
     cancel_event: threading.Event | None, timeout_per_chunk: float | None,
-    piece_name: str,
+    piece_name: str, depth: int = 0,
 ) -> ChunkOutcome:
-    """청크 1개 전사 + 상한 도달 시 적응형 재분할. 모든 자식이 성공해야 부모 성공."""
+    """청크 1개 전사 + 상한 도달 시 재귀 재분할. 모든 자식이 성공해야 부모 성공.
+
+    P15-07 실측 반영: 60초 분할에서도 루프가 지속되는 구간이 있어, 최소 청크
+    길이에 도달할 때까지 depth를 늘려 재분할한다(무한 재시도 금지).
+    """
     piece = work / piece_name
     chunking.write_chunk_wav(chunking.read_chunk(wav, first, last), piece)
     outcome = transcribe_chunk_wav(piece, model, cli, cancel_event=cancel_event,
                                    timeout_sec=timeout_per_chunk)
-    if outcome.status != "truncated" or max_depth <= 0:
+    outcome.depth = depth
+    if outcome.status != "truncated" or depth >= max_depth:
         return outcome
-    # 상한 도달 — 더 짧은 조각으로 재분할(원본 샘플 범위 보존)
-    sub_ranges = chunking.split_range(first, last, depth=min(max_depth, 1),
+    # 상한 도달 — 절반으로 재분할해 재귀 시도(원본 샘플 범위 보존)
+    sub_ranges = chunking.split_range(first, last, depth=1,
                                       min_chunk_sec=min_chunk_sec)
     if len(sub_ranges) <= 1:
         return outcome  # 더 나눌 수 없다 — truncated 유지
     child_segments: list[tuple[float, float, str]] = []
     child_text: list[str] = []
+    child_depths: list[int] = []
     for sub_index, (a, b) in enumerate(sub_ranges):
         if cancel_event is not None and cancel_event.is_set():
             return ChunkOutcome(first=first, last=last, status="cancelled",
-                                elapsed_sec=outcome.elapsed_sec)
-        sub_piece = work / f"{piece.stem}-part{sub_index}.wav"
+                                elapsed_sec=outcome.elapsed_sec, depth=depth)
+        sub_piece = work / f"{piece.stem}-d{depth + 1}p{sub_index}.wav"
         chunking.write_chunk_wav(chunking.read_chunk(wav, a, b), sub_piece)
-        sub = transcribe_chunk_wav(sub_piece, model, cli, cancel_event=cancel_event,
-                                   timeout_sec=timeout_per_chunk)
+        sub = _transcribe_range_with_retry(
+            wav, work, a, b, model, cli, min_chunk_sec=min_chunk_sec,
+            max_depth=max_depth, cancel_event=cancel_event,
+            timeout_per_chunk=timeout_per_chunk,
+            piece_name=f"{piece.stem}-d{depth + 1}p{sub_index}", depth=depth + 1)
         if sub.status == "cancelled":
             return ChunkOutcome(first=first, last=last, status="cancelled",
-                                elapsed_sec=outcome.elapsed_sec)
+                                elapsed_sec=outcome.elapsed_sec, depth=depth)
         if sub.status != "ok":
             # 자식 실패 → 부모 성공 아님. 부분 출력을 완성으로 쓰지 않는다.
             return ChunkOutcome(first=first, last=last, status=sub.status,
                                 error=f"재분할 실패(부분 {sub_index}): {sub.error}",
-                                elapsed_sec=outcome.elapsed_sec, depth=1)
+                                elapsed_sec=outcome.elapsed_sec, depth=sub.depth)
         child_segments.extend(sub.segments)
         child_text.append(sub.text)
+        child_depths.append(sub.depth)
     return ChunkOutcome(first=first, last=last, status="ok",
                         text=" ".join(child_text), segments=tuple(child_segments),
-                        elapsed_sec=outcome.elapsed_sec, depth=1)
+                        elapsed_sec=outcome.elapsed_sec, depth=depth + 1
+                        if not child_depths else max(child_depths))
 
 
 def _cancelled(plan: chunking.ChunkPlan, outcomes: list[ChunkOutcome], started: float) -> ChunkedResult:
