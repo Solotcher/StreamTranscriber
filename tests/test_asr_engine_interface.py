@@ -73,3 +73,42 @@ def test_incomplete_audio_adds_warning():
         text="", segments=(), duration_sec=1.0, audio_complete=False)
     converted = iface.from_cohere_result(result, model_revision="fcdf11c")
     assert converted.audio_complete is False and converted.warnings == ("불완전한 오디오 추출",)
+
+
+def test_chunked_result_conversion_reports_chunk_stats():
+    """P15-06 — 청킹 상태를 실측값으로 보고한다(임의 생성 금지)."""
+    from types import SimpleNamespace
+    chunked = SimpleNamespace(
+        status="incomplete", duration_sec=300.0,
+        segments=((0.0, 2.0, "가"),), full_text="가", audio_complete=False,
+        chunks=(SimpleNamespace(status="ok", depth=0),
+                SimpleNamespace(status="ok", depth=1),
+                SimpleNamespace(status="error", depth=1)),
+        warnings=("청크 2 실패",), truncated_chunks=1)
+    result = iface.from_chunked_result(
+        chunked, model_revision="fcdf11c", model_id="cohere-transcribe-2.0",
+        quantization="Q8_0", elapsed_sec=42.0)
+    assert result.total_chunks == 3 and result.ok_chunks == 2
+    assert result.failed_chunks == 1 and result.retried_chunks == 2
+    assert result.output_truncations == 1
+    assert result.partial_result is True and result.audio_complete is False
+    assert result.elapsed_sec == 42.0  # 실측값
+
+
+def test_cohere_result_elapsed_only_when_measured():
+    from types import SimpleNamespace
+    result = SimpleNamespace(text="가", segments=((0.0, 1.0, "가"),),
+                             duration_sec=2.0, audio_complete=True)
+    assert iface.from_cohere_result(result, model_revision="r").elapsed_sec == 0.0
+    measured = iface.from_cohere_result(result, model_revision="r", elapsed_sec=9.5)
+    assert measured.elapsed_sec == 9.5
+
+
+def test_existing_interface_consumers_unchanged():
+    """기존 소비자 호환 — 기본 확장 필드는 None."""
+    outcome = SimpleNamespace(
+        segment_count=1, elapsed_sec=1.0, duration_sec=2.0, cancelled=False,
+        subtitle_rows=((0.0, 1.0, "가"),), audio_complete=True)
+    result = iface.from_whisper_outcome(
+        outcome, model_id="m", model_revision="r", quantization="q", language="ko")
+    assert result.total_chunks is None and result.partial_result is False

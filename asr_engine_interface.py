@@ -30,7 +30,11 @@ class EngineSegment:
 
 @dataclass(frozen=True)
 class EngineResult:
-    """엔진 실행 결과 표준 구조 — 지시서 §6 필수 반환 정보."""
+    """엔진 실행 결과 표준 구조 — 지시서 §6 필수 반환 정보.
+
+    P15-06 확장 필드: 청킹 실행의 상태를 실측값으로 보고한다. 기본값은
+    기존 소비자(테스트·UI)와의 호환성을 유지한다.
+    """
 
     engine_id: str
     model_id: str
@@ -45,6 +49,14 @@ class EngineResult:
     audio_complete: bool
     cancelled: bool
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    # --- P15-06 확장: 청킹 실행 상태 (기본값 None = 단일 실행 경로) ---
+    total_chunks: int | None = None
+    ok_chunks: int | None = None
+    failed_chunks: int | None = None
+    retried_chunks: int | None = None
+    input_range_verified: bool | None = None
+    output_truncations: int | None = None
+    partial: bool | None = None
 
     @property
     def timestamp_type(self) -> str:
@@ -53,6 +65,11 @@ class EngineResult:
             return TIMESTAMP_NONE
         kinds = {segment.timestamp_type for segment in self.segments}
         return kinds.pop() if len(kinds) == 1 else TIMESTAMP_NONE
+
+    @property
+    def partial_result(self) -> bool:
+        """부분 결과 여부 — audio_complete=True만으로 완전 전사를 단정하지 않는다."""
+        return bool(self.partial) or bool(self.failed_chunks)
 
 
 def from_whisper_outcome(
@@ -89,24 +106,71 @@ def from_whisper_outcome(
     )
 
 
-def from_cohere_result(result: Any, *, model_revision: str) -> EngineResult:
-    """cohere_cpp_engine.CohereResult를 표준 구조로 변환한다."""
+def from_cohere_result(
+    result: Any, *, model_revision: str, model_id: str = "cohere-transcribe-2.0",
+    quantization: str = "Q8_0", elapsed_sec: float | None = None,
+    backend: str = "vulkan",
+) -> EngineResult:
+    """cohere_cpp_engine.CohereResult를 표준 구조로 변환한다.
+
+    elapsed_sec는 실측값이 전달될 때만 채운다 — 없으면 0.0(측정 안 함)을 유지해
+    임의 시간을 생성하지 않는다. 청킹 실행 상태는 from_chunked_result로 변환한다.
+    """
     rows = tuple(
         EngineSegment(start, end, text, TIMESTAMP_SEGMENT)
         for start, end, text in result.segments
     )
     return EngineResult(
         engine_id="transcribe.cpp-vulkan",
-        model_id="cohere-transcribe-2.0",
+        model_id=model_id,
         model_revision=model_revision,
-        quantization="Q8_0",
-        backend="vulkan",
+        quantization=quantization,
+        backend=backend,
         language="ko",
         duration_sec=result.duration_sec,
-        elapsed_sec=0.0,  # CohereResult에 측정값이 없다 — 임의로 채우지 않는다
+        elapsed_sec=elapsed_sec or 0.0,  # 실측값이 없으면 0.0 — 임의 생성 금지
         segments=rows,
         full_text=result.text,
         audio_complete=result.audio_complete,
         cancelled=False,
         warnings=() if result.audio_complete else ("불완전한 오디오 추출",),
+    )
+
+
+def from_chunked_result(
+    result: Any, *, model_revision: str, model_id: str, quantization: str,
+    elapsed_sec: float,
+) -> EngineResult:
+    """cohere_chunked_engine.ChunkedResult를 표준 구조로 변환한다(P15-06).
+
+    청크 상태 통계를 실측값으로 보고하고, 미완료 청크가 있으면 partial_result=True.
+    """
+    rows = tuple(
+        EngineSegment(start, end, text, TIMESTAMP_SEGMENT)
+        for start, end, text in result.segments
+    )
+    ok = sum(1 for c in result.chunks if c.status == "ok")
+    failed = sum(1 for c in result.chunks if c.status not in ("ok", "cancelled"))
+    retried = sum(1 for c in result.chunks if c.depth > 0)
+    return EngineResult(
+        engine_id="transcribe.cpp-vulkan",
+        model_id=model_id,
+        model_revision=model_revision,
+        quantization=quantization,
+        backend="vulkan",
+        language="ko",
+        duration_sec=result.duration_sec,
+        elapsed_sec=elapsed_sec,
+        segments=rows,
+        full_text=result.full_text,
+        audio_complete=result.audio_complete,
+        cancelled=result.status == "cancelled",
+        warnings=tuple(result.warnings),
+        total_chunks=len(result.chunks),
+        ok_chunks=ok,
+        failed_chunks=failed,
+        retried_chunks=retried,
+        input_range_verified=result.status == "ok",
+        output_truncations=result.truncated_chunks,
+        partial=result.status != "ok",
     )
