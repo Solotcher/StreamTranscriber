@@ -29,6 +29,57 @@ def test_jsonl_converts_milliseconds_for_unicode_path(tmp_path):
     )
 
 
+def test_silence_row_without_segments_is_success(tmp_path):
+    """무음 파일은 segments 필드 자체가 없고 text가 빈 문자열로 성공한다(실제 CLI 계약)."""
+    wav = tmp_path / "in.wav"
+    stdout = '{"type":"batch_header","load_ms":1.0}\n' + json.dumps(
+        {"file": str(wav), "text": "", "mel_ms": 1.3, "encode_ms": 68.5, "decode_ms": 25.2}) + "\n"
+    text, segments = parse_cohere_output(stdout, VULKAN_LOG, wav, 1.0)
+    assert text == "" and segments == ()
+
+
+def test_nonempty_text_with_missing_segments_rejected(tmp_path):
+    """텍스트가 있는데 세그먼트 배열이 없으면 시각 근거가 없으므로 거부한다."""
+    wav = tmp_path / "in.wav"
+    stdout = '{"type":"batch_header","load_ms":1.0}\n' + json.dumps(
+        {"file": str(wav), "text": "한국어"}) + "\n"
+    with pytest.raises(CohereEngineError, match="세그먼트"):
+        parse_cohere_output(stdout, VULKAN_LOG, wav, 2)
+
+
+def test_text_segment_content_mismatch_rejected(tmp_path):
+    """전체 텍스트가 세그먼트 내용과 불일치하면 누락으로 거부한다."""
+    wav = tmp_path / "in.wav"
+    stdout = response(wav, segments=[{"t0_ms": 120, "t1_ms": 1340, "text": "다른 말"}])
+    with pytest.raises(CohereEngineError, match="누락"):
+        parse_cohere_output(stdout, VULKAN_LOG, wav, 2)
+
+
+@pytest.mark.parametrize("t1_ms", [2009, 2011])
+def test_tiny_rounding_tolerance(tmp_path, t1_ms):
+    """엔진 ms 반올림 오차 1ms는 허용하고 그 이상은 거부한다(실측 2.010s 경계 기준)."""
+    wav = tmp_path / "in.wav"
+    stdout = response(wav, segments=[{"t0_ms": 0, "t1_ms": t1_ms, "text": "한국어"}])
+    if t1_ms == 2009:
+        assert parse_cohere_output(stdout, VULKAN_LOG, wav, 2.010)[1] == ((0, 2.009, "한국어"),)
+    else:
+        with pytest.raises(CohereEngineError, match="시각"):
+            parse_cohere_output(stdout, VULKAN_LOG, wav, 2.010)
+
+
+def test_preserves_raw_text_when_timestamps_invalid(tmp_path):
+    """텍스트는 정상이나 시각이 잘못된 경우 원시 결과를 별도 예외 속성으로 보존한다."""
+    wav = tmp_path / "in.wav"
+    stdout = response(wav, segments=[
+        {"t0_ms": 120, "t1_ms": 1340, "text": "한국어"},
+        {"t0_ms": 1400, "t1_ms": 90000, "text": "넘침"},
+    ])
+    with pytest.raises(CohereEngineError) as exc:
+        parse_cohere_output(stdout, VULKAN_LOG, wav, 2)
+    assert exc.value.raw_text == "한국어"
+    assert exc.value.raw_segments == ((0.12, 1.34, "한국어"),)
+
+
 def test_accepts_exact_duration(tmp_path):
     wav = tmp_path / "한글 경로.wav"
     stdout = response(wav, segments=[

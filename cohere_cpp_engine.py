@@ -16,7 +16,13 @@ from whisper_cpp_engine import extract_audio_to_wav
 
 
 class CohereEngineError(RuntimeError):
-    """Cohere 실행 또는 출력 검증 실패."""
+    """Cohere 실행 또는 출력 검증 실패 — 텍스트만 유효하면 raw_*에 원시 결과를 보존한다."""
+
+    def __init__(self, message: str, *, raw_text: str = "",
+                 raw_segments: tuple[tuple[float, float, str], ...] = ()):
+        super().__init__(message)
+        self.raw_text = raw_text
+        self.raw_segments = raw_segments
 
 
 class CohereCancelled(RuntimeError):
@@ -38,7 +44,11 @@ def _reject_json_constant(token: str) -> None:
 def parse_cohere_output(
     stdout: str, stderr: str, wav: Path, duration_sec: float,
 ) -> tuple[str, tuple[tuple[float, float, str], ...]]:
-    """고정 CLI의 JSONL에서 검증된 전사와 초 단위 세그먼트를 반환한다."""
+    """고정 CLI의 JSONL에서 검증된 전사와 초 단위 세그먼트를 반환한다.
+
+    무음 파일은 text="" + segments 필드 부재가 성공 계약이다(실제 CLI 실측).
+    시각 검증 실패 시 raw_text/raw_segments에 원시 결과를 보존해 예외로 전달한다.
+    """
     backends = re.findall(r"^\[info\] cohere_v2: using (.+?) backend: (\S+)\s*$", stderr, re.M)
     if len(backends) != 1 or backends[0][0] != "vulkan" or not re.fullmatch(r"Vulkan\d+", backends[0][1]):
         raise CohereEngineError("Cohere Vulkan 백엔드 확인 실패")
@@ -54,10 +64,14 @@ def parse_cohere_output(
     if "error" in result or not isinstance(file, str) or Path(file) not in (wav, Path(wav.name)):
         raise CohereEngineError("Cohere 전사 오류 또는 입력 파일 불일치")
     text, segments = result.get("text"), result.get("segments")
-    if not isinstance(text, str) or not text.strip() or not isinstance(segments, list) or not segments:
+    if not isinstance(text, str):
+        raise CohereEngineError("Cohere 전사 텍스트 누락")
+    if not text.strip() and segments is None:
+        return "", ()  # 완전 무음 — 정상 처리(실제 CLI 계약)
+    if not isinstance(segments, list) or (not text.strip()) != (not segments):
         raise CohereEngineError("Cohere 전사 텍스트 또는 세그먼트 누락")
     rows: list[tuple[float, float, str]] = []
-    previous = 0
+    previous = 0.0
     for segment in segments:
         if not isinstance(segment, dict):
             raise CohereEngineError("Cohere 세그먼트 형식 오류")
@@ -69,10 +83,17 @@ def parse_cohere_output(
             start, end = start / 1000, end / 1000
         except OverflowError as exc:
             raise CohereEngineError("Cohere 세그먼트 시각 범위 오류") from exc
-        if not 0 <= previous <= start <= end <= duration_sec:
-            raise CohereEngineError("Cohere 세그먼트 시각 범위 오류")
+        # 엔진은 ms 반올림으로 1ms까지 초과할 수 있다(실측: 2.010s 경계). 1ms만 허용.
+        if not (0 <= previous <= start <= end <= max(duration_sec, 0.0) + 0.001):
+            raise CohereEngineError("Cohere 세그먼트 시각 범위 오류",
+                                    raw_text=text.strip(), raw_segments=tuple(rows))
         rows.append((start, end, words.strip()))
         previous = start
+    # 전체 텍스트가 세그먼트 내용과 일치하는지 — 결합 후 비교(누락 검사)
+    joined = " ".join(words for _, _, words in rows)
+    if "".join(joined.split()) != "".join(text.split()):
+        raise CohereEngineError("Cohere 세그먼트 내용 누락: 전체 텍스트 불일치",
+                                raw_text=text.strip(), raw_segments=tuple(rows))
     return text.strip(), tuple(rows)
 
 
