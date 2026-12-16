@@ -37,7 +37,10 @@ COHERE_MODEL_SPEC: dict[str, tuple[str, str, int, str]] = {
     "cohere-transcribe-2.0-nano-Q8_0": (
         "cohere-transcribe-2.0-nano-Q8_0.gguf", "handy-computer/cohere-transcribe-2.0-nano-gguf",
         527797280, "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"),
-}
+    "cohere-transcribe-2.0-Q8_0": (
+        "cohere-transcribe-2.0-Q8_0.gguf", "handy-computer/cohere-transcribe-2.0-gguf",
+        2352361856, "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"),
+}  # 실측 SHA-256: 5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca
 
 
 @dataclass(frozen=True)
