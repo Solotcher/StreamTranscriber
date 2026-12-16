@@ -35,3 +35,9 @@
 - Whisper 참고값: `C:\Users\User\st-exp\private-broadcast-20261215-225057\summary.json`
 - Cohere 단일 실패: `...\cohere2-full-184437\runs\cohere2-q8`
 - Cohere 청킹 완주: `...\chunked-full2-213152\chunked-result.json`
+
+## 확장 실측 (P15-07 후속, 2026-12-17)
+
+4개 장시간 방송(2h05m·3h50m·3h51m·4h00m, 총 ~14시간)을 청킹 파이프라인으로 실측했다. 모두 RTF 10.87~14.51x로 처리됐고, 3h51m 방송은 청크 121/121 전부 성공으로 완전 완주했다. 나머지 3개의 미회수 청크 7개는 **재귀 재분할·재실행으로 7/7 회수**를 확인했다(1단계 분할 미회수분 포함). 상세는 `COHERE_CHUNKING_BENCHMARK.md` 참조.
+
+**품질(CER)은 계속 NOT_TESTED** — 정답 구간이 없어 완주·시간축 도달·출력 존재만 판정했다.
