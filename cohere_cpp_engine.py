@@ -76,7 +76,9 @@ def parse_cohere_output(
         raise CohereEngineError("Cohere JSONL 헤더·결과 형식 오류")
     file = result.get("file")
     if "error" in result or not isinstance(file, str) or Path(file) not in (wav, Path(wav.name)):
-        raise CohereEngineError("Cohere 전사 오류 또는 입력 파일 불일치")
+        engine_error = result.get("error")
+        detail = f" — 엔진 보고: {engine_error}" if engine_error else ""
+        raise CohereEngineError(f"Cohere 전사 오류 또는 입력 파일 불일치{detail}")
     text, segments = result.get("text"), result.get("segments")
     if not isinstance(text, str):
         raise CohereEngineError("Cohere 전사 텍스트 누락")
