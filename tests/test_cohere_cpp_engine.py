@@ -139,7 +139,7 @@ def test_requires_one_header_and_one_row(tmp_path, transform):
 
 @pytest.fixture
 def media(tmp_path):
-    paths = tuple(tmp_path / name for name in ("한글 방송.mp4", "model.gguf", "transcribe-cli.exe"))
+    paths = tuple(tmp_path / name for name in ("한글 방송.mp4", "cohere-transcribe-2.0-nano-Q8_0.gguf", "transcribe-cli.exe"))
     for path in paths:
         path.touch()
     return paths
@@ -161,7 +161,7 @@ def test_preexisting_cancel_skips_extraction(monkeypatch, media):
         engine.transcribe_video_cohere(*media, cancel_event=cancel)
 
 
-def test_cancel_after_extraction_discards_wav(monkeypatch, media):
+def test_cancel_after_extraction_discards_wav(fake_model_ok, monkeypatch, media):
     cancel = threading.Event()
     staged = []
 
@@ -178,7 +178,64 @@ def test_cancel_after_extraction_discards_wav(monkeypatch, media):
     assert len(staged) == 1 and not staged[0].parent.exists()
 
 
-def test_progress_events_report_stages(monkeypatch, media):
+def test_model_cache_isolated_and_hash_verified(tmp_path, monkeypatch):
+    """§5.3 — 전용 캐시 분리, 크기·SHA-256 불일치 거부, 오프라인 사용."""
+    monkeypatch.setattr(engine, "models_cache_dir", lambda: tmp_path / "cohere-cache")
+    path = engine.model_path_for("cohere-transcribe-2.0-nano-Q8_0")
+    assert path.parent == tmp_path / "cohere-cache" and path.name == "cohere-transcribe-2.0-nano-Q8_0.gguf"
+    with pytest.raises(ValueError):
+        engine.model_path_for("없는-모델")
+
+    # 부재 → 실행 거부(자동 다운로드 없음)
+    with pytest.raises(CohereEngineError, match="파일 없음"):
+        engine.verify_model(path)
+
+    # 수동 설치 시나리오 — 사용자가 캐시 디렉터리에 파일을 둔다
+    path.parent.mkdir(parents=True)
+    # 크기 불일치 → 해시 계산 전 거부
+    path.write_bytes(b"short")
+    with pytest.raises(CohereEngineError, match="크기 불일치"):
+        engine.verify_model(path)
+
+    # 크기는 맞지만 내용 손상 → SHA-256 거부
+    path.write_bytes(b"\0" * 527797280)
+    with pytest.raises(CohereEngineError, match="SHA-256 불일치"):
+        engine.verify_model(path)
+
+    # 위조 모델로 transcribe 시작 차단 — CLI 기동 전 거부
+    monkeypatch.setattr(engine, "extract_audio_to_wav", lambda *_: pytest.fail("unexpected extraction"))
+    cli = tmp_path / "cli.exe"
+    cli.touch()
+    (tmp_path / "video.mp4").touch()
+    with pytest.raises(CohereEngineError, match="SHA-256 불일치"):
+        engine.transcribe_video_cohere(tmp_path / "video.mp4", path, cli)
+
+
+
+def test_verify_model_reports_size_and_hash(monkeypatch, tmp_path):
+    """유효 모델은 (크기, 해시)를 반환하고 취소 이벤트를 존중한다."""
+    monkeypatch.setattr(engine, "models_cache_dir", lambda: tmp_path)
+    path = engine.model_path_for("cohere-transcribe-2.0-nano-Q8_0")
+    # 실제 528MB 파일 없이 검증하려면 스펙을 짧은 픽스처로 교체
+    monkeypatch.setattr(engine, "COHERE_MODEL_SPEC", {
+        "tiny": (path.name, "x", 4,
+                 "67cae9ab36f990c08bebe1466ee5802419ba07d11641f3bb56fc5dac2f1d4304")})
+    path.write_bytes(b"\x3b\x5d\x3f\x7c")
+    size, digest = engine.verify_model(path)
+    assert size == 4 and digest == "67cae9ab36f990c08bebe1466ee5802419ba07d11641f3bb56fc5dac2f1d4304"
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(engine.CohereCancelled):
+        engine.verify_model(path, cancel_event=cancel)
+
+
+@pytest.fixture
+def fake_model_ok(monkeypatch):
+    """프로세스 계약 테스트 기본값 — 모델 검증 통과로 고정(§5.3 전용 테스트는 실제 검증 사용)."""
+    monkeypatch.setattr(engine, "verify_model", lambda *_a, **_kw: (0, ""))
+
+
+def test_progress_events_report_stages(fake_model_ok, monkeypatch, media):
     """추출→추론→결과 검증 단계가 on_progress로 보고된다(임의 정밀 진행률 금지)."""
     video, model, cli = media
     events: list[str] = []
@@ -222,7 +279,7 @@ def test_progress_events_report_stages(monkeypatch, media):
     assert events[:3] == ["extracting", "transcribing", "verifying"] or events.count("transcribing") == 1
 
 
-def test_timeout_scales_with_input_length(monkeypatch, media):
+def test_timeout_scales_with_input_length(fake_model_ok, monkeypatch, media):
     """기본 제한은 입력 길이 기반으로 계산되어 감시에 전달된다 — 하한 보장."""
     video, model, cli = media
     seen: dict[str, float] = {}
@@ -269,7 +326,7 @@ def test_timeout_scales_with_input_length(monkeypatch, media):
     assert seen["limit"] > 60
 
 
-def test_child_processes_killed_on_cancel(monkeypatch, media):
+def test_child_processes_killed_on_cancel(fake_model_ok, monkeypatch, media):
     """취소 시 본 프로세스뿐 아니라 자식 프로세스 트리도 종료를 시도한다."""
     video, model, cli = media
     cancel = threading.Event()
@@ -326,7 +383,7 @@ def test_temp_io_errors_follow_adapter_error_contract(monkeypatch, media, operat
 
 
 @pytest.mark.parametrize("scenario", ["ok", "cancel", "cancel_on_exit", "timeout", "exit_error"])
-def test_cli_lifecycle_preserves_existing_result(monkeypatch, media, scenario):
+def test_cli_lifecycle_preserves_existing_result(fake_model_ok, monkeypatch, media, scenario):
     video, model, cli = media
     existing = [video.with_suffix(".txt"), video.with_suffix(".srt")]
     for path in existing:

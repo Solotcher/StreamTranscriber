@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import re
 import subprocess
@@ -28,6 +29,15 @@ class CohereEngineError(RuntimeError):
 
 class CohereCancelled(RuntimeError):
     """사용자 요청으로 Cohere 후보 실행을 취소했다."""
+
+
+# 모델 출처·리비전 고정 — 2026-12-16 HF handy-computer 실측
+COHERE_MODEL_SPEC: dict[str, tuple[str, str, int, str]] = {
+    # id: (파일명, HuggingFace 저장소, 바이트 크기, SHA-256)
+    "cohere-transcribe-2.0-nano-Q8_0": (
+        "cohere-transcribe-2.0-nano-Q8_0.gguf", "handy-computer/cohere-transcribe-2.0-nano-gguf",
+        527797280, "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"),
+}
 
 
 @dataclass(frozen=True)
@@ -163,6 +173,45 @@ def default_timeout_sec(duration: float) -> float:
     return max(_MIN_TIMEOUT_SEC, min(_MAX_TIMEOUT_SEC, duration * _TIMEOUT_PER_AUDIO_SEC))
 
 
+def models_cache_dir() -> Path:
+    """Cohere 전용 모델 캐시 — whisper.cpp 캐시와 분리한다(동명 파일 충돌 방지)."""
+    return Path.home() / ".cache" / "stream-transcriber" / "cohere"
+
+
+def model_path_for(model_id: str) -> Path:
+    """고정 스펙의 모델 캐시 경로 — 미등록 id는 ValueError."""
+    if model_id not in COHERE_MODEL_SPEC:
+        raise ValueError(f"미등록 Cohere 모델 id: {model_id}")
+    return models_cache_dir() / COHERE_MODEL_SPEC[model_id][0]
+
+
+def verify_model(model: Path, cancel_event: threading.Event | None = None,
+                 chunk_bytes: int = 8 << 20) -> tuple[int, str]:
+    """모델 파일을 스펙과 대조해 (바이트 수, SHA-256)을 반환한다 — 불일치·부재는 실행 거부.
+
+    대형 파일이므로 청크 단위로 읽고 취소를 확인한다. 크기 불일치는 해시 계산 전에 거부해
+    손상 파일의 전체 읽기를 피한다. 임의 크기 스펙(테스트)도 허용한다.
+    """
+    _check_cancel(cancel_event)
+    if not model.is_file():
+        raise CohereEngineError(f"Cohere 모델 파일 없음: {model}")
+    spec = next((spec for spec in COHERE_MODEL_SPEC.values() if spec[0] == model.name), None)
+    if spec is None:
+        raise CohereEngineError(f"Cohere 모델 스펙 미등록: {model.name}")
+    size = model.stat().st_size
+    if size != spec[2]:
+        raise CohereEngineError(f"Cohere 모델 크기 불일치: {model.name} (예상 {spec[2]} / 실제 {size})")
+    digest = hashlib.sha256()
+    with model.open("rb") as fh:
+        while chunk := fh.read(chunk_bytes):
+            digest.update(chunk)
+            _check_cancel(cancel_event)
+    actual = digest.hexdigest()
+    if actual != spec[3]:
+        raise CohereEngineError(f"Cohere 모델 SHA-256 불일치: {model.name} — 손상 가능성, 실행 거부")
+    return size, actual
+
+
 def _spawn_popen(args: list[str], *, cwd: Path, stdout, stderr) -> subprocess.Popen:
     """CLI 프로세스 기동 간접층 — 테스트가 전역 subprocess를 건드리지 않게 한다."""
     return subprocess.Popen(
@@ -188,8 +237,9 @@ def transcribe_video_cohere(
     _check_cancel(cancel_event)
     if on_progress is not None:
         on_progress("extracting")
-    if not video.is_file() or not model.is_file() or not cli.is_file():
-        raise CohereEngineError("입력 파일, Cohere 모델 또는 CLI 없음")
+    if not video.is_file() or not cli.is_file():
+        raise CohereEngineError("입력 파일 또는 Cohere CLI 없음")
+    verify_model(model, cancel_event)  # §5.3 — 손상 모델은 CLI 기동 전 거부
     if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0):
         raise CohereEngineError("Cohere 실행 시간 제한은 양수여야 합니다")
     try:
