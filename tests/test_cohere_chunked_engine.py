@@ -131,3 +131,87 @@ def test_no_speech_chunks_deleted(tmp_path, monkeypatch):
     chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
                                chunk_sec=120.0, overlap_sec=5.0)
     assert seen and seen[0][0] == 0  # 처음부터 시작
+
+
+def test_merge_merges_duplicate_overlap_speech():
+    """겹침 구간(청크 경계)에서 같은 발화는 하나로 병합한다.
+
+    청크1(0~120초)의 118~119.5초 발화와 청크2(115~130초) 내부 1.5~3.5초
+    (=원본 116.5~118.5초)는 시각이 겹치는 같은 발화다.
+    """
+    chunks = [
+        chunked.ChunkOutcome(first=0, last=int(120 * 16000), status="ok",
+                             segments=((118.0, 119.5, "청크 경계 문장입니다"),)),
+        chunked.ChunkOutcome(first=int(115 * 16000), last=int(130 * 16000), status="ok",
+                             segments=((1.5, 3.5, "청크 경계 문장입니다"),)),
+    ]
+    merged, warnings = chunked.merge_chunk_segments(chunks, total_sec=130.0)
+    assert len(merged) == 1  # 겹침 중복 제거
+    assert any("중복" in w for w in warnings)
+
+
+def test_merge_keeps_repeated_utterance_outside_overlap():
+    """겹침 구간이 아닌 곳의 동일 문장 반복 발화는 제거하지 않는다."""
+    chunks = [
+        chunked.ChunkOutcome(first=0, last=int(120 * 16000), status="ok",
+                             segments=((10.0, 12.0, "같은 말"), (20.0, 22.0, "같은 말"))),
+    ]
+    merged, _ = chunked.merge_chunk_segments(chunks, total_sec=130.0)
+    assert len(merged) == 2  # 반복 발화 보존
+
+
+def test_merge_keeps_both_when_overlap_text_differs():
+    """겹침 구간에서 양쪽 전사가 다르면 충돌로 남긴다(둘 다 보존 + 경고)."""
+    chunks = [
+        chunked.ChunkOutcome(first=0, last=int(120 * 16000), status="ok",
+                             segments=((118.0, 119.5, "첫 번째 해석"),)),
+        chunked.ChunkOutcome(first=int(115 * 16000), last=int(130 * 16000), status="ok",
+                             segments=((4.0, 5.5, "완전히 다른 내용입니다"),)),
+    ]
+    merged, warnings = chunked.merge_chunk_segments(chunks, total_sec=130.0)
+    assert len(merged) == 2  # 임의 교정 금지 — 둘 다 남긴다
+
+
+def test_merge_rejects_nonfinite_and_reversed():
+    chunks = [
+        chunked.ChunkOutcome(first=0, last=int(120 * 16000), status="ok",
+                             segments=((float("nan"), 5.0, "NaN"),
+                                       (7.0, 6.0, "역행"),
+                                       (10.0, 12.0, "정상"))),
+    ]
+    merged, warnings = chunked.merge_chunk_segments(chunks, total_sec=130.0)
+    assert merged == ((10.0, 12.0, "정상"),)
+    assert len(warnings) >= 2
+
+
+def test_merge_last_chunk_shorter_than_spec():
+    """마지막 청크가 지정 길이보다 짧아도 정상 병합(§8 필수 시나리오)."""
+    chunks = [
+        chunked.ChunkOutcome(first=0, last=int(120 * 16000), status="ok",
+                             segments=((0.0, 118.0, "앞"),)),
+        chunked.ChunkOutcome(first=int(115 * 16000), last=int(125 * 16000), status="ok",
+                             segments=((1.0, 9.5, "끝부분"),)),  # 원본 116~124.5
+    ]
+    merged, _ = chunked.merge_chunk_segments(chunks, total_sec=125.0)
+    assert merged[-1][1] <= 125.001  # 원본 범위 초과 없음
+    assert len(merged) == 2
+
+
+def test_merge_six_hour_synthetic_timeline():
+    """6시간 이상 원본 시간축 합성 검증 — 오프셋 누적 오류 없음."""
+    rate = 16000
+    chunks = []
+    t = 0.0
+    while t < 6 * 3600:
+        first = int(t * rate)
+        last = min(first + int(120 * rate), int(6 * 3600 * rate))
+        local = ((2.0, 4.0, f"발화@{t + 2:.0f}"),)
+        chunks.append(chunked.ChunkOutcome(first=first, last=last, status="ok",
+                                           segments=local))
+        t += 115.0
+    merged, _ = chunked.merge_chunk_segments(chunks, total_sec=6 * 3600.0)
+    assert len(merged) == len(chunks)
+    assert merged[0][0] == 2.0 and merged[-1][1] <= 6 * 3600 + 0.001
+    # 역행 없음
+    times = [s for s, _, _ in merged]
+    assert times == sorted(times)

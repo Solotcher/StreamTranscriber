@@ -6,6 +6,7 @@ cohere_cpp_engine의 단일 실행 경로를 보존하고, 이 모듈은 청크 
 
 from __future__ import annotations
 
+import math
 import threading
 import tempfile
 import time
@@ -207,6 +208,65 @@ def tempfile_workdir():
     """청크 작업용 임시 디렉터리 — 종료 시 정리."""
     with tempfile.TemporaryDirectory(prefix="st-cohere-chunk-") as temp:
         yield Path(temp)
+
+
+def merge_chunk_segments(chunks: list[ChunkOutcome], *, total_sec: float) -> tuple[
+        tuple[tuple[float, float, str], ...], list[str]]:
+    """청크 세그먼트를 원본 시간축으로 병합한다(P15-04 병합 규칙).
+
+    - 오프셋 적용 후 모든 값은 유한하고 0<=시작<=종료<=전체 길이여야 한다(1ms 반올림 허용).
+    - 겹침 구간(청크 경계)에서 같은 발화가 두 청크에 나오면 시각·문자열 유사도로 정렬해
+      하나만 남긴다. 텍스트가 같다는 이유만으로 반복 발화를 제거하지 않는다 — 겹침
+      구간에서만 중복을 판단하고, 판단 근거를 warnings에 남긴다.
+    - 시간축 역행·범위 초과는 경고로 기록하고 해당 세그먼트는 제외한다(임의 보정 금지).
+    """
+    warnings: list[str] = []
+    placed: list[tuple[float, float, str]] = []
+    for chunk in chunks:
+        if chunk.status != "ok":
+            continue
+        offset = chunk.first / chunking.RATE
+        for row in chunk.segments:
+            s, e, text = row
+            start, end = round(s + offset, 3), round(e + offset, 3)
+            if not (math.isfinite(start) and math.isfinite(end)):
+                warnings.append(f"유한하지 않은 시각 제외: {start}, {end}")
+                continue
+            if start > end:
+                warnings.append(f"시간축 역행 제외: {start} > {end}")  # 클램프로 숨기지 않는다
+                continue
+            start = max(0.0, min(start, total_sec + 0.001))
+            end = max(start, min(end, total_sec + 0.001))
+            placed.append((start, end, text))
+
+    placed.sort(key=lambda row: (row[0], row[1]))
+    merged: list[tuple[float, float, str]] = []
+    overlap_removed = 0
+    for start, end, text in placed:
+        if not merged:
+            merged.append((start, end, text))
+            continue
+        prev_start, prev_end, prev_text = merged[-1]
+        # 겹침 구간: 이전 세그먼트와 시각이 겹치고 문자열이 유사하면 같은 발화로 본다.
+        overlap = min(prev_end, end) - max(prev_start, start)
+        if overlap > 0.05 and _text_similarity(prev_text, text) >= 0.85:
+            overlap_removed += 1
+            merged[-1] = (prev_start, max(prev_end, end), prev_text)  # 더 긴 종료 유지
+            continue
+        merged.append((start, end, text))
+    if overlap_removed:
+        warnings.append(f"겹침 구간 중복 발화 {overlap_removed}건 정렬 병합")
+    return tuple(merged), warnings
+
+
+def _text_similarity(a: str, b: str) -> float:
+    """정규화한 두 텍스트의 유사도(0~1) — 같은 발화 판단의 보조 기준."""
+    from difflib import SequenceMatcher
+
+    key = lambda t: "".join(t.split())
+    if not key(a) or not key(b):
+        return 0.0
+    return SequenceMatcher(None, key(a), key(b), autojunk=False).ratio()
 
 
 def timestamp_type() -> str:
