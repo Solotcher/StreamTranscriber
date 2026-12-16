@@ -91,3 +91,17 @@ Heami TTS 한국어 스트레스 음원(BGM 겹침·노래 유사·작은 목소
 | RX 7600 오프라인 Vulkan | ❌ 미검증 | Phase 2 검증 항목 |
 | DLL 경로 분리 | ❌ 미구현 | Phase 2 — `native/cohere-vulkan-x64/` 분리 필요 |
 | 라이선스 고지 | ⚠️ 문서 기재 | 앱 내 고지 UI 미구현 |
+
+## 9. Cohere 2 실방송 완주 검증 (2026-12-16 추가)
+
+실제 방송 1시간 42분(6175.6초) WAV로 Cohere Transcribe 2 Q8_0을 실측했다 — Nano 실패(512토큰 상한)의 원인이 모델 크기인지 확인하는 것이 목적이었다.
+
+| 항목 | 결과 |
+|---|---|
+| 종료 코드 | **1 (실패)** |
+| 경고 | `output truncated at the 512-token sequence cap` 1회 |
+| 부분 출력 | 191세그먼트, 53x realtime (116초) — 완성본 아님 |
+
+**판정: 완주 실패.** 512토큰 상한은 Nano가 아니라 **cohere_v2 계열의 공통 한계**로 확정됐다(모델 크기와 무관). FLEURS 낭독 품질(CER 4.68%)과 실방송 완주는 별개 판정이며, 실방송 전사 용도에서는 현재 기존 Whisper가 유일한 완주 성공 엔진이다. Cohere 계열을 앱에 통합하려면 상한 회피 설계(예: 앱 레벨 청킹)가 별도로 필요하다.
+
+원본 로그: `C:\Users\User\st-exp\private-broadcast-20261215-225057\cohere2-full-184437`
