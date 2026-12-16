@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -102,15 +103,33 @@ def _check_cancel(event: threading.Event | None) -> None:
         raise CohereCancelled("Cohere 전사 취소")
 
 
+def _run_taskkill(pid: int) -> None:
+    """taskkill /F /T 실행 — 감시 루프를 막지 않게 파이프를 붙이지 않는다."""
+    DETACHED = 0x00000008  # DETACHED_PROCESS — 부모 콘솔·파이프에 붙지 않는다
+    subprocess.run(
+        ["taskkill", "/F", "/T", "/PID", str(pid)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        creationflags=DETACHED,
+    )
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Windows 자식 프로세스 트리를 종료한다 — 실패해도 본 kill이 프로세스를 회수한다."""
+    _run_taskkill(pid)
+
+
 def _wait_for_cli(
     proc: subprocess.Popen, cancel_event: threading.Event | None, timeout_sec: float,
 ) -> int:
+    """지정 시간까지 CLI를 감시한다 — 취소는 폴링 간 즉시, 시간 초과는 트리 종료 후 실패."""
     deadline = time.monotonic() + timeout_sec
+    timed_out = False
     try:
         while True:
             _check_cancel(cancel_event)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                timed_out = True
                 raise CohereEngineError("Cohere CLI 실행 시간 초과")
             try:
                 code = proc.wait(timeout=min(remaining, 0.2))
@@ -120,8 +139,36 @@ def _wait_for_cli(
             return code
     finally:
         if proc.poll() is None:
+            if getattr(proc, "pid", None):
+                _kill_process_tree(proc.pid)  # CLI가 남긴 자식 프로세스까지 회수
             proc.kill()
-            proc.wait()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass  # 회수 실패도 취소·시간 초과 예외를 방해하지 않는다
+        elif timed_out and getattr(proc, "pid", None):
+            # 비정상 정지 감지: 이미 종료했어도 남은 자식 트리를 회수한다.
+            _kill_process_tree(proc.pid)
+
+
+# CLI 상한 실측: 6175.6초 오디오에서 Nano decode ~43초 → 실측 처리 속도의 안전 계수.
+# 하한 60초: 로드가 지배하는 짧은 파일 보호. 상한 7200초: 2시간 파일의 비정상 정지 감시.
+_MIN_TIMEOUT_SEC = 60.0
+_MAX_TIMEOUT_SEC = 7200.0
+_TIMEOUT_PER_AUDIO_SEC = 12.0
+
+
+def default_timeout_sec(duration: float) -> float:
+    """입력 길이 기반 실행 시간 제한 — 실측 처리 속도의 안전 계수, 하한·상한 고정."""
+    return max(_MIN_TIMEOUT_SEC, min(_MAX_TIMEOUT_SEC, duration * _TIMEOUT_PER_AUDIO_SEC))
+
+
+def _spawn_popen(args: list[str], *, cwd: Path, stdout, stderr) -> subprocess.Popen:
+    """CLI 프로세스 기동 간접층 — 테스트가 전역 subprocess를 건드리지 않게 한다."""
+    return subprocess.Popen(
+        args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
 
 
 def transcribe_video_cohere(
@@ -130,13 +177,20 @@ def transcribe_video_cohere(
     cli: Path,
     *,
     cancel_event: threading.Event | None = None,
-    timeout_sec: float = 1800,
+    timeout_sec: float | None = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> CohereResult:
-    """로컬 파일을 Cohere Vulkan으로 전사하고 기존 출력은 변경하지 않는다."""
+    """로컬 파일을 Cohere Vulkan으로 전사하고 기존 출력은 변경하지 않는다.
+
+    on_progress는 실제 단계명(extracting/transcribing/verifying)만 보고한다.
+    CLI가 진행률을 제공하지 않으므로 임의의 정밀 진행률을 생성하지 않는다.
+    """
     _check_cancel(cancel_event)
+    if on_progress is not None:
+        on_progress("extracting")
     if not video.is_file() or not model.is_file() or not cli.is_file():
         raise CohereEngineError("입력 파일, Cohere 모델 또는 CLI 없음")
-    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+    if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0):
         raise CohereEngineError("Cohere 실행 시간 제한은 양수여야 합니다")
     try:
         with tempfile.TemporaryDirectory(prefix="st-cohere-") as temp:
@@ -155,16 +209,18 @@ def transcribe_video_cohere(
                 "-l", "ko", "--style", "verbatim", "--timestamps", "segment",
                 "--batch", batch.name, "--batch-jsonl",
             ]
+            if on_progress is not None:
+                on_progress("transcribing")
             stdout_path, stderr_path = work / "stdout.jsonl", work / "stderr.log"
             with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
                 _check_cancel(cancel_event)
-                proc = subprocess.Popen(
-                    args, cwd=work, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                code = _wait_for_cli(proc, cancel_event, timeout_sec)
+                proc = _spawn_popen(args, cwd=work, stdout=stdout, stderr=stderr)
+                limit = default_timeout_sec(duration) if timeout_sec is None else timeout_sec
+                code = _wait_for_cli(proc, cancel_event, limit)
             if code != 0:
                 raise CohereEngineError(f"Cohere CLI 비정상 종료: {code}")
+            if on_progress is not None:
+                on_progress("verifying")
             text, segments = parse_cohere_output(
                 stdout_path.read_text(encoding="utf-8"),
                 stderr_path.read_text(encoding="utf-8", errors="replace"),

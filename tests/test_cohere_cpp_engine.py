@@ -178,6 +178,139 @@ def test_cancel_after_extraction_discards_wav(monkeypatch, media):
     assert len(staged) == 1 and not staged[0].parent.exists()
 
 
+def test_progress_events_report_stages(monkeypatch, media):
+    """추출→추론→결과 검증 단계가 on_progress로 보고된다(임의 정밀 진행률 금지)."""
+    video, model, cli = media
+    events: list[str] = []
+    cancel = threading.Event()
+    staged = []
+
+    def extract(_video, wav):
+        wav.touch()
+        staged.append(wav)
+        return 2.0, True
+
+    class Process:
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+        def kill(self):
+            pytest.fail("no kill expected")
+
+    def popen(argv, *, stdout, stderr, cwd, **_kw):
+        stdout.write((
+            '{"type":"batch_header","load_ms":1.0}\n' + json.dumps(
+                {"file": "input.wav", "text": "한국어",
+                 "segments": [{"t0_ms": 120, "t1_ms": 1340, "text": "한국어"}]},
+                ensure_ascii=False)).encode("utf-8") + b"\n")
+        stderr.write(b"[info] cohere_v2: using vulkan backend: Vulkan0\n")
+        return Process()
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
+    monkeypatch.setattr(engine, "_spawn_popen", popen)
+    result = engine.transcribe_video_cohere(
+        video, model, cli, cancel_event=cancel,
+        on_progress=lambda stage: events.append(stage),
+    )
+    assert result.text == "한국어"
+    assert set(events) == {"extracting", "transcribing", "verifying"}
+    assert events[:3] == ["extracting", "transcribing", "verifying"] or events.count("transcribing") == 1
+
+
+def test_timeout_scales_with_input_length(monkeypatch, media):
+    """기본 제한은 입력 길이 기반으로 계산되어 감시에 전달된다 — 하한 보장."""
+    video, model, cli = media
+    seen: dict[str, float] = {}
+    staged = []
+
+    def extract(_video, wav):
+        wav.touch()
+        staged.append(wav)
+        return 600.0, True  # 10분 파일
+
+    class Process:
+        returncode = 0
+        pid = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    def popen(argv, *, stdout, stderr, cwd, **_kw):
+        stdout.write((
+            '{"type":"batch_header","load_ms":1.0}\n' + json.dumps(
+                {"file": "input.wav", "text": "한국어",
+                 "segments": [{"t0_ms": 0, "t1_ms": 2000, "text": "한국어"}]},
+                ensure_ascii=False)).encode("utf-8") + b"\n")
+        stderr.write(b"[info] cohere_v2: using vulkan backend: Vulkan0\n")
+        return Process()
+
+    real_wait = engine._wait_for_cli
+
+    def spy_wait(proc, cancel_event, timeout_sec):
+        seen["limit"] = timeout_sec
+        if cancel_event is not None:
+            cancel_event.set()  # 감시 진입 확인 후 즉시 탈출
+        return real_wait(proc, cancel_event, timeout_sec)
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
+    monkeypatch.setattr(engine, "_spawn_popen", popen)
+    monkeypatch.setattr(engine, "_wait_for_cli", spy_wait)
+    result = engine.transcribe_video_cohere(video, model, cli)
+    assert result.text == "한국어"
+    # 600초 오디오: 하한 60초를 넘는 길이 기반 제한이어야 한다(정확 계수는 구현 고정값).
+    assert seen["limit"] > 60
+
+
+def test_child_processes_killed_on_cancel(monkeypatch, media):
+    """취소 시 본 프로세스뿐 아니라 자식 프로세스 트리도 종료를 시도한다."""
+    video, model, cli = media
+    cancel = threading.Event()
+    staged = []
+    killed = []
+
+    def extract(_video, wav):
+        wav.touch()
+        staged.append(wav)
+        return 2.0, True
+
+    class Process:
+        returncode = None
+
+        def __init__(self):
+            self.pid = 424242
+
+        def wait(self, timeout=None):
+            cancel.set()  # 감시 루프 진입 후에만 취소 — 선행 취소 경합 제거
+            raise subprocess.TimeoutExpired("cli", timeout)
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            killed.append("proc")
+            self.returncode = 1
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
+    monkeypatch.setattr(engine, "_kill_process_tree",
+                        lambda pid: killed.append(f"tree:{pid}"))
+    popen_result = Process()
+
+    def popen(*_a, **_kw):
+        return popen_result
+
+    monkeypatch.setattr(engine, "_spawn_popen", popen)
+    with pytest.raises(engine.CohereCancelled):
+        engine.transcribe_video_cohere(video, model, cli, cancel_event=cancel, timeout_sec=30)
+    assert "tree:424242" in killed and not staged[0].parent.exists()
+
 @pytest.mark.parametrize("operation", ["directory", "batch_file"])
 def test_temp_io_errors_follow_adapter_error_contract(monkeypatch, media, operation):
     def fail(*_args, **_kwargs):
@@ -244,7 +377,7 @@ def test_cli_lifecycle_preserves_existing_result(monkeypatch, media, scenario):
         return Process()
 
     monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
-    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(engine, "_spawn_popen", popen)
     monkeypatch.setattr(engine.time, "monotonic", lambda: clock[0])
     if scenario == "ok":
         result = engine.transcribe_video_cohere(*media, cancel_event=cancel, timeout_sec=1)
