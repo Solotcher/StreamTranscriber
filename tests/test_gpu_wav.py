@@ -158,3 +158,34 @@ def test_reports_audio_integrity(monkeypatch, tmp_path):
 
     _duration, complete = extract_audio_to_wav(tmp_path / "in.wav", tmp_path / "out.wav")
     assert complete is False  # 손상 스킵 1건 → 유실 있음
+
+
+def test_extract_audio_respects_cancel(tmp_path):
+    """P15-05 — 추출 중 협력 취소: 패킷 경계에서 KeyboardInterrupt."""
+    import threading
+    from pathlib import Path
+    import pytest
+    from whisper_cpp_engine import extract_audio_to_wav
+    # 1초짜리 wav를 mp4처럼 열 수 없으므로 PyAV 입력이 필요 — 실제 wav는 디코딩 불가.
+    # 대신 cancel이 set된 상태에서 wav 입력 시 KeyboardInterrupt가 추출 시작 직후 발생하는지 확인.
+    import wave as wave_mod
+    wav_in = tmp_path / "in.wav"
+    with wave_mod.open(str(wav_in), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(16000 * 2))
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(KeyboardInterrupt):
+        extract_audio_to_wav(wav_in, tmp_path / "out.wav", cancel_event=cancel)
+
+
+def test_extract_audio_without_cancel_unchanged(tmp_path):
+    """cancel_event=None이면 기존 동작 유지(호환성)."""
+    import wave as wave_mod
+    from whisper_cpp_engine import extract_audio_to_wav
+    wav_in = tmp_path / "in.wav"
+    with wave_mod.open(str(wav_in), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(32000 * 2))  # 2초분
+    duration, complete = extract_audio_to_wav(wav_in, tmp_path / "out.wav")
+    assert abs(duration - 2.0) < 0.1 and complete

@@ -59,7 +59,11 @@ def transcribe_chunk_wav(
     chunk_wav: Path, model: Path, cli: Path, *,
     cancel_event: threading.Event | None = None, timeout_sec: float | None = None,
 ) -> ChunkOutcome:
-    """청크 WAV 1개를 전사한다 — 어댑터의 verify→spawn→parse 계약을 재사용한다."""
+    """청크 WAV 1개를 전사한다 — 어댑터의 verify→spawn→parse 계약을 재사용한다.
+
+    출력 상한 검증(P15-05): 종료 코드뿐 아니라 어댑터가 보고한 truncated 상태를
+    함께 확인한다. 종료 0이라도 잘림이 명시되면 정상 결과로 처리하지 않는다.
+    """
     import cohere_cpp_engine as adapter
 
     started = time.monotonic()
