@@ -88,6 +88,11 @@ def test_accepts_exact_duration(tmp_path):
     assert parse_cohere_output(stdout, VULKAN_LOG, wav, 2.010)[1] == ((0, 2.010, "한국어"),)
 
 
+def test_unicode_path_with_emoji_and_spaces(tmp_path):
+    """§5.4 — 이모지·공백 포함 경로도 한글과 동일 계약으로 처리한다."""
+    wav = tmp_path / "방송 🎬 2026 년.wav"
+    assert parse_cohere_output(response(wav), VULKAN_LOG, wav, 2)[0] == "한국어"
+
 def test_accepts_cli_relative_filename(tmp_path):
     wav = tmp_path / "한글 경로.wav"
     assert parse_cohere_output(response(wav, file=wav.name), VULKAN_LOG, wav, 2)[0] == "한국어"

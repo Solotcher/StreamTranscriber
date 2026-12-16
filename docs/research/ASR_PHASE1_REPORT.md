@@ -80,3 +80,14 @@ Heami TTS 한국어 스트레스 음원(BGM 겹침·노래 유사·작은 목소
 - VAD 실험: `C:\Users\User\st-exp\vad-exp-20261216\{stress2.wav,vad-report2.json,vad-run2.json}`
 - 하이브리드 PoC: `C:\Users\User\st-exp\fleurs-full-20261215-231804\{hybrid-poc\hybrid-report.json,detection-rate.json,hybrid-cer-compare.json}`
 - 실방송 A/B: `C:\Users\User\st-exp\private-broadcast-20261215-225057\summary.json`
+
+## 8. §5.4 배포 안정성 검증 추가 (2026-12-16)
+
+| 항목 | 판정 | 근거 |
+|---|---|---|
+| 한글·공백 경로 | ✅ 어댑터 계약 검증 | `test_jsonl_converts_milliseconds_for_unicode_path` + RX 7600 실측 |
+| **이모지·공백 경로** | ✅ 어댑터로 해결 | 어댑터는 임시 ASCII 경로에 WAV를 복사해 실행 — 실측 성공(방송 🎬 테스트.wav). **CLI 단독은 이모지 경로를 해석하지 못함**(입력 "could not open WAV", 출력 "cannot open for writing" 확인) — 어댑터 없이 CLI를 직접 쓰는 배포는 불가 |
+| 깨끗한 Windows | ⚠️ CPU만 검증 | 네트워크 차단 Sandbox에서 Cohere CPU 전사 성공(Phase 0) |
+| RX 7600 오프라인 Vulkan | ❌ 미검증 | Phase 2 검증 항목 |
+| DLL 경로 분리 | ❌ 미구현 | Phase 2 — `native/cohere-vulkan-x64/` 분리 필요 |
+| 라이선스 고지 | ⚠️ 문서 기재 | 앱 내 고지 UI 미구현 |
