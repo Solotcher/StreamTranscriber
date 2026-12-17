@@ -1,4 +1,6 @@
 """P16-09 정답 검수 도구 계약 — CER·S/D/I, 층화 표본, 미검증 상태를 고정한다."""
+import json
+
 import groundtruth_tool as gt
 
 
@@ -60,6 +62,93 @@ def test_score_new_metrics_wer_propernoun_boundary(tmp_path):
     assert report["boundary_preservation_rate"] == 1.0  # 경계 발화 보존됨
     assert report["hallucination_rate"] == 1.0  # 무음 1건 중 환각 후보 1건
     assert report["repeat_error_rate"] == round(1 / 3, 4)  # 3세그먼트 중 반복 1건
+
+
+def test_build_drafts_votes_and_agreement():
+    """P1.7 검수 부담 최소화 — 모델 투표로 초벌 정답을 만들고 일치도를 표시한다."""
+    samples = {"samples": [{"id": "seg-000000", "start": 0.0, "end": 2.0,
+                            "class": "representative"}]}
+    models = {"seg-000000": {
+        "cohere": {"text": "가나다"},
+        "whisper_q5_0": {"text": "가나다"},
+        "whisper_f16": {"text": "가나다"},
+        "qwen_1_7b": {"text": "가나다라"},
+    }}
+    drafts = gt.build_drafts(samples, models)
+    assert drafts[0]["draft_text"] == "가나다"  # 3/4 다수
+    assert drafts[0]["agreement"] == "다수 일치(3/4)"
+    assert drafts[0]["confirmed"] is False  # 초벌 — 확정 아님
+
+
+def test_build_drafts_full_agreement_and_split(tmp_path):
+    samples = {"samples": [
+        {"id": "a", "start": 0.0, "end": 1.0, "class": "representative"},
+        {"id": "b", "start": 2.0, "end": 3.0, "class": "representative"},
+    ]}
+    models = {
+        "a": {m: {"text": "완전일치"} for m in
+              ("cohere", "whisper_q5_0", "whisper_f16", "qwen_1_7b")},
+        "b": {"cohere": {"text": "첫해석"}, "whisper_q5_0": {"text": "둘해석"},
+              "whisper_f16": {"text": "첫해석"}, "qwen_1_7b": {"text": "둘해석"}},
+    }
+    drafts = gt.build_drafts(samples, models)
+    assert drafts[0]["agreement"] == "전체 일치(4/4)"
+    assert drafts[0]["draft_text"] == "완전일치"
+    assert drafts[1]["agreement"] == "분열(2/2)"
+    assert drafts[1]["draft_text"] == "첫해석"  # 동률 시 whisper_f16 우선(기존 고품질 기준)
+
+
+def test_score_excludes_unconfirmed_drafts():
+    """사람이 확정하지 않은 초벌은 정답으로 취급하지 않는다."""
+    result = {"segment_list": [[0.0, 2.0, "가나다"]]}
+    answers = [
+        {"id": "a", "start": 0.0, "end": 2.0, "class": "representative",
+         "text": "가나다", "confirmed": True},
+        {"id": "b", "start": 3.0, "end": 4.0, "class": "representative",
+         "text": "초벌미확인", "confirmed": False},
+    ]
+    report = gt.score_answers(answers, result)
+    assert report["quality"] == "SCORED"
+    assert report["answers"] == 1  # 확정 1건만 계산
+    assert report["unconfirmed_drafts"] == 1
+    assert [d["id"] for d in report["per_segment"]] == ["a"]
+
+
+def test_score_without_confirmed_field_stays_compatible():
+    """confirmed 필드가 없는 기존 JSON 답안은 사람이 쓴 것으로 간주(하위 호환)."""
+    result = {"segment_list": [[0.0, 2.0, "가나다"]]}
+    answers = [{"id": "a", "start": 0.0, "end": 2.0,
+                "class": "representative", "text": "가나다"}]
+    report = gt.score_answers(answers, result)
+    assert report["quality"] == "SCORED" and report["answers"] == 1
+    assert report["unconfirmed_drafts"] == 0
+
+
+def test_review_state_roundtrip_and_export(tmp_path):
+    """검수 앱 상태 — 초벌 로드(model-comparison에서 생성)·확정·export를 검증한다."""
+    import review_tool as rt
+    pkg = tmp_path
+    (pkg / "model-comparison.json").write_text(json.dumps({"samples": [{
+        "id": "seg-000000", "start_sec": 0.0, "end_sec": 2.0,
+        "class": "representative", "cohere": {"text": "가나다"},
+        "whisper_q5_0": {"text": "가나다"}, "whisper_f16": {"text": "가나다라"},
+        "qwen_1_7b": {"text": "가나다"}}]}), encoding="utf-8")
+
+    state = rt.load_state(pkg)
+    assert state["drafts"][0]["confirmed"] is False  # 초벌 — 미검수
+    assert state["drafts"][0]["start"] == 0.0  # 비교 JSON의 시각이 samples로 전달됨
+    assert state["drafts"][0]["agreement"] == "다수 일치(3/4)"
+
+    state["drafts"][0]["draft_text"] = "가나다"
+    state["drafts"][0]["confirmed"] = True
+    rt.save_state(pkg, state)
+    saved = json.loads((pkg / "verified-answers.json").read_text(encoding="utf-8-sig"))
+    assert saved[0]["confirmed"] is True and saved[0]["text"] == "가나다"
+    # 확정 답안만 채점에 반영된다
+    result = {"segment_list": [[0.0, 2.0, "가나다"]]}
+    report = gt.score_answers(saved, result)
+    assert report["quality"] == "SCORED" and report["answers"] == 1
+    assert report["unconfirmed_drafts"] == 0
 
 
 def test_score_reports_timestamp_errors_and_hallucination():

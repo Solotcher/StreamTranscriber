@@ -170,10 +170,18 @@ def build_samples(result: dict, per_class: int = 4, seed: int = 20261217) -> dic
 
 def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
                   seed: int = 20261217) -> dict:
-    """정답 구간별 CER·S/D/I와 마이크로 CER, 누락·환각 후보·반복을 산출한다."""
-    if not answers:
+    """정답 구간별 CER·S/D/I와 마이크로 CER, 누락·환각 후보·반복을 산출한다.
+
+    confirmed=False(사람 미검수 초벌)는 확정 정답이 아니므로 계산에서 제외하고
+    개수만 보고한다(P1.7). confirmed 필드가 없는 답안은 사람이 쓴 것으로 간주한다.
+    """
+    confirmed = [a for a in answers if a.get("confirmed", True)]
+    unconfirmed = len(answers) - len(confirmed)
+    if not confirmed:
         return {"quality": "NOT_TESTED",
-                "note": "사람이 확인한 정답이 없다 — 수치 산출 불가(미검증)."}
+                "note": "사람이 확정한 정답이 없다 — 수치 산출 불가(미검증).",
+                "unconfirmed_drafts": unconfirmed}
+    answers = confirmed
     segments = _segment_rows(result)
 
     def model_text(start: float, end: float) -> str:
@@ -243,6 +251,7 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
     return {
         "quality": "SCORED",
         "answers": len(answers),
+        "unconfirmed_drafts": unconfirmed,
         "micro_cer": micro_cer,
         "micro_wer": (round((word_ops["sub"] + word_ops["del"] + word_ops["ins"])
                             / word_ops["ref_words"], 4)
@@ -265,6 +274,51 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
         "repeated_texts": repeats,
         "per_segment": details,
     }
+
+
+TIE_PRIORITY = ("whisper_f16", "cohere", "whisper_q5_0", "qwen_1_7b")
+
+
+def build_drafts(samples: dict, models: dict) -> list[dict]:
+    """모델 교차 투표로 초벌 정답 후보를 만든다 — confirmed=False(사람 미검수).
+
+    사용 가능한 모델 출력을 정규화해 투표하고, 최다 득표 안을 초벌로 둔다.
+    동률 시 whisper_f16(기존 고품질 기준)을 우선한다. 초벌은 확정 정답이 아니며,
+    사람이 확인·수정해 confirmed=True가 되어야 채점에 계산된다.
+    """
+    rows = samples.get("samples", []) if isinstance(samples, dict) else samples
+    drafts = []
+    for row in rows:
+        mid = row["id"]
+        model_out = models.get(mid, {})
+        votes: dict[str, list[tuple[str, str]]] = {}
+        for mname in ("cohere", "whisper_q5_0", "whisper_f16", "qwen_1_7b"):
+            text = (model_out.get(mname) or {}).get("text", "")
+            if normalize(text):
+                votes.setdefault(normalize(text), []).append((mname, text.strip()))
+        if not votes:
+            drafts.append({**row, "draft_text": "", "agreement": "전체 무출력",
+                           "confirmed": False, "models": model_out})
+            continue
+        best_norm = max(votes, key=lambda k: len(votes[k]))
+        top = len(votes[best_norm])
+        total = sum(len(v) for v in votes.values())
+        best_text = votes[best_norm][0][1]
+        tied_groups = sorted((len(v) for v in votes.values()), reverse=True)
+        if top == total:
+            agreement = f"전체 일치({total}/{total})"
+        elif len(tied_groups) > 1 and tied_groups[1] == top:
+            agreement = f"분열({top}/{tied_groups[1]})"
+            for pri in TIE_PRIORITY:
+                hit = [pair for pair in votes[best_norm] if pair[0] == pri]
+                if hit:
+                    best_text = hit[0][1]
+                    break
+        else:
+            agreement = f"다수 일치({top}/{total})"
+        drafts.append({**row, "draft_text": best_text, "agreement": agreement,
+                       "confirmed": False, "models": model_out})
+    return drafts
 
 
 def read_answers(path: Path) -> list[dict]:
