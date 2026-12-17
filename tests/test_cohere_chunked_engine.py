@@ -30,7 +30,8 @@ def fake_engine(monkeypatch, *, transcripts=None, fail_ranges=None):
             n = audio.getnframes()
         for lo, hi in fail_ranges:
             if lo <= n <= hi:
-                raise adapter.CohereEngineError("Cohere CLI 비정상 종료: 1")
+                raise adapter.CohereEngineError("Cohere CLI 비정상 종료: 1",
+                                                kind="truncated")
         text = transcripts.get(n, f"발화 {n}")
         return SimpleNamespace(text=text, segments=((0.5, min(2.0, n / 16000), text),),
                                duration_sec=n / 16000, audio_complete=True)
@@ -237,7 +238,8 @@ def test_recursive_children_times_offset_to_parent_range(tmp_path, monkeypatch):
             n = audio.getnframes()
         if n > int(60 * 16000):  # 120초 청크만 실패 — 60초 조각은 성공
             raise adapter.CohereEngineError(
-                "Cohere 전사 오류 또는 입력 파일 불일치 — 엔진 보고: output truncated")
+                "Cohere 전사 오류 또는 입력 파일 불일치 — 엔진 보고: output truncated",
+                kind="truncated")
         return SimpleNamespace(text=f"발화 {n}",
                                segments=((10.0, 12.0, f"발화 {n}"),),
                                duration_sec=n / 16000, audio_complete=True)
@@ -462,7 +464,7 @@ def test_recursive_retry_recovers_deep_truncation(tmp_path, monkeypatch):
             cancel_event = cancel_event  # noqa — 취소 없음
             raise adapter.CohereEngineError(
                 "Cohere 전사 오류 또는 입력 파일 불일치 — 엔진 보고: "
-                "output truncated: decode hit the context/generation cap")
+                "output truncated: decode hit the context/generation cap", kind="truncated")
         return real(video, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
 
     monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
@@ -486,7 +488,8 @@ def test_recursive_retry_gives_up_at_min_chunk(tmp_path, monkeypatch):
             n = audio.getnframes()
         if n > int(5 * 16000):  # 10초(최소) 이상은 전부 실패
             raise adapter.CohereEngineError(
-                "Cohere 전사 오류 또는 입력 파일 불일치 — 엔진 보고: output truncated")
+                "Cohere 전사 오류 또는 입력 파일 불일치 — 엔진 보고: output truncated",
+                kind="truncated")
         return real(video, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
 
     monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)

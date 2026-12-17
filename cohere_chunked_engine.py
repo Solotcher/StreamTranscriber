@@ -96,11 +96,8 @@ def transcribe_chunk_wav(
                             elapsed_sec=time.monotonic() - started)
     except adapter.CohereEngineError as exc:
         message = str(exc)
-        status = "error"
-        # 상한 도달: (1) CLI rc=1 — "비정상 종료", (2) 배치 JSONL의 error 필드
-        # "output truncated..."(rc=0이어도 채워짐 — 실측). 부분 출력을 완성으로 쓰지 않는다.
-        if "비정상 종료" in message or "output truncated" in message:
-            status = "truncated"
+        # P16-05: 구조화된 kind로 분류 — 문자열 매칭 제거.
+        status = "truncated" if exc.kind == "truncated" else "error"
         return ChunkOutcome(first=0, last=0, status=status, error=message, attempts=1,
                             elapsed_sec=time.monotonic() - started)
     return ChunkOutcome(first=0, last=0, status="ok", text=result.text, attempts=1,

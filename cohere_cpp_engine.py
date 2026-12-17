@@ -18,11 +18,16 @@ from whisper_cpp_engine import extract_audio_to_wav
 
 
 class CohereEngineError(RuntimeError):
-    """Cohere 실행 또는 출력 검증 실패 — 텍스트만 유효하면 raw_*에 원시 결과를 보존한다."""
+    """Cohere 실행 또는 출력 검증 실패 — 텍스트만 유효하면 raw_*에 원시 결과를 보존한다.
 
-    def __init__(self, message: str, *, raw_text: str = "",
+    kind(P16-05): truncated | model_invalid | timeout | io | unknown — 호출부가
+    재분할 대상(truncated)과 일반 오류를 문자열 매칭 없이 구분하게 한다.
+    """
+
+    def __init__(self, message: str, *, kind: str = "unknown", raw_text: str = "",
                  raw_segments: tuple[tuple[float, float, str], ...] = ()):
         super().__init__(message)
+        self.kind = kind
         self.raw_text = raw_text
         self.raw_segments = raw_segments
 
@@ -145,7 +150,7 @@ def _wait_for_cli(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
-                raise CohereEngineError("Cohere CLI 실행 시간 초과")
+                raise CohereEngineError("Cohere CLI 실행 시간 초과", kind="timeout")
             try:
                 code = proc.wait(timeout=min(remaining, 0.2))
             except subprocess.TimeoutExpired:
@@ -243,10 +248,10 @@ def transcribe_video_cohere(
     if on_progress is not None:
         on_progress("extracting")
     if not video.is_file() or not cli.is_file():
-        raise CohereEngineError("입력 파일 또는 Cohere CLI 없음")
+        raise CohereEngineError("입력 파일 또는 Cohere CLI 없음", kind="model_invalid")
     verify_model(model, cancel_event)  # §5.3 — 손상 모델은 CLI 기동 전 거부
     if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0):
-        raise CohereEngineError("Cohere 실행 시간 제한은 양수여야 합니다")
+        raise CohereEngineError("Cohere 실행 시간 제한은 양수여야 합니다", kind="invalid_output")
     temp_dir = tempfile.TemporaryDirectory(prefix="st-cohere-")
     try:
         work = Path(temp_dir.name)
@@ -255,7 +260,7 @@ def transcribe_video_cohere(
             duration, complete = extract_audio_to_wav(video, wav)
         except Exception as exc:
             _check_cancel(cancel_event)
-            raise CohereEngineError(f"Cohere WAV 추출 실패: {type(exc).__name__}") from exc
+            raise CohereEngineError(f"Cohere WAV 추출 실패: {type(exc).__name__}", kind="io") from exc
         _check_cancel(cancel_event)
         # Windows CLI가 한글 임시 경로를 파일 목록에서 직접 해석하지 않게 한다.
         batch.write_text(f"{wav.name}\n", encoding="utf-8")
