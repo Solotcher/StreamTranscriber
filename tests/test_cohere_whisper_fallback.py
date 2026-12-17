@@ -108,6 +108,38 @@ def test_fallback_offset_restored_for_offset_chunk(tmp_path, monkeypatch):
     assert result.segments[-1][:2] == (125.0, 127.0)  # 115 + 10~12
 
 
+def test_fallback_and_cohere_boundary_merge(tmp_path, monkeypatch):
+    """정상 Cohere 청크와 폴백 청크의 경계에서도 겹침 중복이 병합된다.
+
+    엔진이 달라도 병합 계약(원본 시간축·겹침 정렬)은 동일해야 한다(P1.7 감수 §4·§5).
+    """
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+    # 청크1(0~120초)은 Cohere 성공, 청크2(115~130초)는 잘림 → 폴백
+    batch_stub(monkeypatch, fail_ids={"chunk-0001"}, first_spawn_only=True)
+
+    def fake_fallback(piece, *, cancel_event=None):
+        return chunked.ChunkOutcome(first=0, last=0, status="ok", text="경계 발화",
+                                    segments=((1.5, 3.5, "경계 발화"),),
+                                    engine="whisper-fallback:large-v3-f16")
+
+    # 청크1의 배치 행: 118~119.5초 발화(청크 내부) — 폴백(원본 116.5~118.5)과 겹침
+    # first_spawn_only 없음 — 재시도·재분할 전부 실패해야 폴백에 도달한다(15초 청크).
+    batch_stub(monkeypatch, fail_ids={"chunk-0001"},
+               row_overrides={
+                   "chunk-0000.wav": {"text": "경계 발화",
+                                      "segments": [{"t0_ms": 118000, "t1_ms": 119500,
+                                                    "text": "경계 발화"}]}})
+    monkeypatch.setattr(chunked, "transcribe_chunk_wav_whisper_fallback", fake_fallback)
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0)
+    assert result.status == "ok"
+    engines = {c.engine for c in result.chunks}
+    assert engines == {"cohere", "whisper-fallback:large-v3-f16"}
+    # 겹침 구간(원본 116.5~119.5)의 동일 발화 → 1개로 병합
+    assert sum(1 for _, _, t in result.segments if t == "경계 발화") == 1
+
+
 def test_fallback_result_survives_resume(tmp_path, monkeypatch):
     """폴백으로 완료된 청크는 재개에서도 엔진 정보가 보존된다."""
     wav = tmp_path / "long.wav"

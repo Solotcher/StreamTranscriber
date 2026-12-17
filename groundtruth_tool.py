@@ -70,6 +70,46 @@ def cer_details(reference: str, hypothesis: str) -> dict:
             "ins": ins, "ref_chars": len(ref), "hyp_chars": len(hyp)}
 
 
+def wer_details(reference: str, hypothesis: str) -> dict:
+    """단어 수준 WER과 S/D/I — 공백 분절 후 CER과 동일한 편집 거리 방식.
+
+    기준 단어 수가 0이면 WER=None. 한국어 교착어 특성상 CER 보조 지표다.
+    """
+    ref_words = normalize(reference).split() or (
+        [w for w in reference.split() if w.strip()])
+    hyp_words = normalize(hypothesis).split() or (
+        [w for w in hypothesis.split() if w.strip()])
+    if not ref_words:
+        return {"wer": None, "sub": 0, "del": 0, "ins": len(hyp_words),
+                "ref_words": 0, "hyp_words": len(hyp_words)}
+    matcher = SequenceMatcher(None, ref_words, hyp_words, autojunk=False)
+    sub = ins = dele = 0
+    for tag, a1, a2, b1, b2 in matcher.get_opcodes():
+        if tag == "replace":
+            sub += max(a2 - a1, b2 - b1)
+        elif tag == "delete":
+            dele += a2 - a1
+        elif tag == "insert":
+            ins += b2 - b1
+    return {"wer": round((sub + dele + ins) / len(ref_words), 4),
+            "sub": sub, "del": dele, "ins": ins,
+            "ref_words": len(ref_words), "hyp_words": len(hyp_words)}
+
+
+def proper_noun_accuracy(reference: str, hypothesis: str,
+                         proper_nouns: list[str] | None) -> float | None:
+    """고유명사 정확도 — 사용자가 표기한 고유명사가 모델 출력에 보존된 비율.
+
+    정답에 고유명사 표기가 없으면 None(미산출). 임의 개체명 추정을 하지 않는다.
+    """
+    if not proper_nouns:
+        return None
+    hyp = normalize(hypothesis)
+    hits = sum(1 for noun in proper_nouns
+               if normalize(noun) and normalize(noun) in hyp)
+    return round(hits / len(proper_nouns), 4)
+
+
 def _candidates(result: dict) -> dict[str, list[dict]]:
     """클래스별 후보 구간을 모은다 — 표본 선택 기준을 코드로 고정한다."""
     segments = _segment_rows(result)
@@ -141,9 +181,21 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
         return " ".join(rows)
 
     details = []
+    word_ops = {"sub": 0, "del": 0, "ins": 0, "ref_words": 0}
     for answer in answers:
         hyp = model_text(answer["start"], answer["end"])
         detail = cer_details(answer.get("text", ""), hyp)
+        word = wer_details(answer.get("text", ""), hyp)
+        if word["wer"] is not None:
+            word_ops["sub"] += word["sub"]
+            word_ops["del"] += word["del"]
+            word_ops["ins"] += word["ins"]
+            word_ops["ref_words"] += word["ref_words"]
+        # 고유명사 — 정답의 proper_nouns 필드(목록 또는 쉼표 구분 문자열)
+        pn = answer.get("proper_nouns") or []
+        if isinstance(pn, str):
+            pn = [p.strip() for p in pn.replace(",", " ").split() if p.strip()]
+        pna = proper_noun_accuracy(answer.get("text", ""), hyp, pn)
         # 타임스탬프 평가 — 정답 구간과 겹치는 모델 세그먼트의 시작·종료 오차(초)
         overlaps = [(s, e) for s, e, _t in segments
                     if s < answer["end"] + 0.5 and e > answer["start"] - 0.5]
@@ -152,7 +204,8 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
         details.append({"id": answer["id"], "class": answer.get("class", "?"),
                         "start": answer["start"], "end": answer["end"],
                         "model": hyp, "start_err_sec": start_err,
-                        "end_err_sec": end_err, **detail})
+                        "end_err_sec": end_err, "wer": word["wer"],
+                        "proper_noun_accuracy": pna, **detail})
     scored = [d for d in details if d["cer"] is not None]
     ref_total = sum(d["ref_chars"] for d in scored)
     ops_total = sum(d["sub"] + d["del"] + d["ins"] for d in scored)
@@ -179,10 +232,28 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
         key = normalize(t)
         seen_norm[key] = seen_norm.get(key, 0) + 1
     repeats = sum(1 for _k, count in seen_norm.items() if count > 1)
+    # P1.7 신규 지표 — 정의를 코드로 고정한다.
+    boundary_scored = [d for d in details if d["class"] == "boundary"
+                       and d["ref_chars"] > 0]
+    boundary_rate = (round(sum(1 for d in boundary_scored if d["hyp_chars"] > 0)
+                           / len(boundary_scored), 4) if boundary_scored else None)
+    silence_total = sum(1 for a in answers if a.get("class") == "silence")
+    pna_values = [d["proper_noun_accuracy"] for d in details
+                  if d.get("proper_noun_accuracy") is not None]
     return {
         "quality": "SCORED",
         "answers": len(answers),
         "micro_cer": micro_cer,
+        "micro_wer": (round((word_ops["sub"] + word_ops["del"] + word_ops["ins"])
+                            / word_ops["ref_words"], 4)
+                      if word_ops["ref_words"] else None),
+        "proper_noun_accuracy": (round(sum(pna_values) / len(pna_values), 4)
+                                 if pna_values else None),
+        "boundary_preservation_rate": boundary_rate,
+        "hallucination_rate": (round(len(hallucination) / silence_total, 4)
+                               if silence_total else None),
+        "repeat_error_rate": (round(repeats / max(1, len(segments)), 4)
+                              if segments else None),
         "sub_del_ins": {"sub": sum(d["sub"] for d in scored),
                         "del": sum(d["del"] for d in scored),
                         "ins": sum(d["ins"] for d in scored)},

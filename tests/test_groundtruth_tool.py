@@ -43,6 +43,25 @@ def test_worksheet_roundtrip_to_score(tmp_path):
     assert report["per_segment"][0]["cer"] == 0.0
 
 
+def test_score_new_metrics_wer_propernoun_boundary(tmp_path):
+    """P1.7 — WER·고유명사 정확도·경계 보존율·환각률·반복 오류율을 산출한다."""
+    result = {"segment_list": [[0.0, 2.0, "가나다"], [0.5, 2.0, "가나다"],
+                               [10.2, 12.4, "노이즈 환각"]]}
+    answers = [
+        {"id": "seg-000000", "start": 0.0, "end": 2.0, "class": "boundary",
+         "text": "가나다 라마바", "proper_nouns": "크라이언스, 스타라이트"},
+        {"id": "gap-000001", "start": 10.0, "end": 12.0, "class": "silence",
+         "text": ""},
+    ]
+    report = gt.score_answers(answers, result)
+    assert report["quality"] == "SCORED"
+    assert report["micro_wer"] is not None and report["micro_wer"] > 0
+    assert report["proper_noun_accuracy"] == 0.0  # 모델 출력에 고유명사 없음
+    assert report["boundary_preservation_rate"] == 1.0  # 경계 발화 보존됨
+    assert report["hallucination_rate"] == 1.0  # 무음 1건 중 환각 후보 1건
+    assert report["repeat_error_rate"] == round(1 / 3, 4)  # 3세그먼트 중 반복 1건
+
+
 def test_score_reports_timestamp_errors_and_hallucination():
     """P1.7 보강 — 시작·종료 시각 오차와 무음 구간 환각 후보를 산출한다."""
     result = {"segment_list": [[0.0, 2.0, "가나다"], [10.2, 12.4, "노이즈에서 환각"]]}
