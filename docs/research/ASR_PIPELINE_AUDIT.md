@@ -25,3 +25,17 @@
 
 - `.tmp/p1507-run.py` 등: 실험용 직접 호출 (제품 경로 아님)
 - 제품 경로: `cohere_chunked_engine.transcribe_chunked` — 이번 카드에서 이 경로만 기준으로 삼는다
+
+## 수정 증거 (P16-01~07 완료 후 추가, 2026-12-17)
+
+| # | 수정 커밋 | 재현/회귀 테스트 |
+|---|---|---|
+| P16-01 | `367cc39` | `test_recursive_children_times_offset_to_parent_range` — 부모 기준 10~12초/70~72초 단언 |
+| P16-02 | `87a5701` | `test_transcribe_chunked_dedups_boundary_overlap_in_product_path` + 구조 오류 게시 차단 테스트 |
+| P16-03 | `1ecfe93` + `9282e89` | 무결성 필드 테스트 + `_covers_full_range` 갭 검출(`test_cancel_preserves_planned_and_attempted_counts`가 갭을 잡는다) |
+| P16-04 | `1f3a4bb` | 재개 0건 재전사(`calls2 == [("batch", ["chunk-0001.wav"])]`), 손상 청크만 재처리, 즉시 취소 manifest 저장 |
+| P16-05 | `1b013b8` | `CohereEngineError.kind` 단위 테스트, 일반 오류 재분할 금지(`test_generic_error_not_resplit` — spawn 1회 단언) |
+| P16-06 | `9282e89` | 모델 로딩 1회(spawn 1회), 행 누락 개별 재시도, 배치 구조 손상 전체 error, 실패 청크만 재시도 배치 |
+| P16-07 | `476bf5b` | 추출기 cancel_event 전달 단언, taskkill 실패 마스킹 제거(caplog 경고), rc≠0·128 경고 구분 |
+
+P16-06 과정에서 추가 발견·수정한 결함: ① `_covers_full_range` 중간 갭 미검출(성공 범위 [0,120]∪[230,300]을 True로 통과) ② `truncated_count` 미갱신(항상 0) ③ `import subprocess`·`_kill_process_tree` 누락(타임아웃·KeyboardInterrupt 경로 NameError) ④ 배치 타임아웃이 총 오디오에 비례하지 않음 ⑤ 무음 행 `segments=[]` 거부(단일 경로 계약과 불일치) ⑥ 드랍된 테스트 15개 복원.
