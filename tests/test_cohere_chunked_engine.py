@@ -81,10 +81,15 @@ def test_truncated_chunk_splits_and_recovers(tmp_path, monkeypatch):
 
 
 def test_truncated_unrecoverable_marks_incomplete(tmp_path, monkeypatch):
-    """최소 길이 이하에서도 실패하면 incomplete — 부분 결과는 완성이 아니다."""
+    """최소 길이 이하에서도 실패하면 incomplete — 부분 결과는 완성이 아니다.
+
+    P1.7 폴백(Whisper)도 실패하는 시나리오 — 폴백 부재 시 truncated 유지.
+    """
     wav = tmp_path / "long.wav"
     make_wav(wav, 130.0)
     batch_stub(monkeypatch, fail_over_frames=160000)  # 10초 초과 전부 실패
+    monkeypatch.setattr(chunked, "transcribe_chunk_wav_whisper_fallback",
+                        lambda *a, **k: None)  # 폴백도 실패
     result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
                                         chunk_sec=120.0, overlap_sec=5.0)
     assert result.status == "incomplete" and not result.audio_complete
@@ -364,10 +369,15 @@ def test_recursive_retry_recovers_deep_truncation(tmp_path, monkeypatch):
 
 
 def test_recursive_retry_gives_up_at_min_chunk(tmp_path, monkeypatch):
-    """최소 청크 길이 이하에서도 실패하면 incomplete — 무한 재시도 금지."""
+    """최소 청크 길이 이하에서도 실패하면 incomplete — 무한 재시도 금지.
+
+    P1.7 폴백도 실패하는 전제 — 폴백 성공 시에는 완주가 정상이다.
+    """
     wav = tmp_path / "long.wav"
     make_wav(wav, 130.0)
     batch_stub(monkeypatch, fail_over_frames=int(5 * 16000))
+    monkeypatch.setattr(chunked, "transcribe_chunk_wav_whisper_fallback",
+                        lambda *a, **k: None)  # 폴백도 실패
     result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
                                         chunk_sec=120.0, overlap_sec=5.0, max_depth=3)
     assert result.status == "incomplete" and not result.audio_complete

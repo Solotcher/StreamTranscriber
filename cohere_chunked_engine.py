@@ -39,6 +39,7 @@ class ChunkOutcome:
     elapsed_sec: float = 0.0
     depth: int = 0
     attempts: int = 1  # 이 청크(자식 포함)의 총 전사 시도 횟수(P16-03)
+    engine: str = "cohere"  # 사용 엔진·모델 — 폴백 시 "whisper-fallback:<모델>"(P1.7)
 
 
 @dataclass
@@ -113,6 +114,35 @@ def transcribe_chunk_wav(
     return ChunkOutcome(first=0, last=0, status="ok", text=result.text, attempts=1,
                         segments=tuple(result.segments),
                         elapsed_sec=time.monotonic() - started)
+
+
+def transcribe_chunk_wav_whisper_fallback(
+    chunk_wav: Path, *, cancel_event: threading.Event | None = None,
+) -> ChunkOutcome | None:
+    """재분할 한계 도달 청크를 Whisper large-v3 FP16 Vulkan으로 대체 전사한다(P1.7).
+
+    정확도 개선 하이브리드와 무관한 실패 복구 전용 폴백이다. 512토큰 상한·Cohere
+    재시도 제한은 변경하지 않는다. 일반 실패는 None — 호출부가 기존 truncated
+    상태를 유지한다. 취소는 CohereCancelled로 일관 변환해 전파한다.
+    """
+    import whisper_cpp_engine as whisper
+
+    started = time.monotonic()
+    try:
+        outcome = whisper.transcribe_video_gpu(
+            chunk_wav, "large-v3-f16", "ko", whisper.find_whisper_cli(),
+            cancel_event=cancel_event)
+    except whisper.VulkanCancelledError as exc:
+        raise _cancel_error()(f"Whisper 폴백 취소: {exc}") from exc
+    except Exception:
+        _check_cancel(cancel_event)  # 취소 경합 — CohereCancelled 우선
+        return None
+    rows = tuple(outcome.subtitle_rows)
+    return ChunkOutcome(
+        first=0, last=0, status="ok",
+        text=" ".join(t for _, _, t in rows), segments=rows,
+        engine="whisper-fallback:large-v3-f16",
+        elapsed_sec=time.monotonic() - started)
 
 
 def transcribe_chunked(
@@ -194,10 +224,11 @@ def transcribe_chunked(
                 first, last = record.first_sample, record.last_sample
                 loaded = _load_chunk_result(results_dir / (record.chunk_id + ".json"),
                                             record.result_sha256)
-                text, segs = loaded
+                text, segs, engine = loaded
                 outcomes.append(ChunkOutcome(
                     first=first, last=last, status="ok", text=text,
-                    segments=tuple(segs), depth=record.depth, attempts=record.attempts))
+                    segments=tuple(segs), depth=record.depth, attempts=record.attempts,
+                    engine=engine))
 
         if cancel_event is not None and cancel_event.is_set():
             return _cancelled(plan, outcomes, overall_started)
@@ -256,12 +287,29 @@ def transcribe_chunked(
                         timeout_per_chunk=timeout_per_chunk,
                         piece_name=name, skip_initial=True,
                         attempts_before=record.attempts)
+                if outcome.status == "truncated":
+                    # P1.7: 재분할 한계 도달 — Whisper large-v3 폴백(실패 복구 전용).
+                    try:
+                        fallback = transcribe_chunk_wav_whisper_fallback(
+                            work / name, cancel_event=cancel_event)
+                    except adapter.CohereCancelled:
+                        return _cancelled(plan, outcomes, overall_started)
+                    if fallback is not None and fallback.status == "ok":
+                        fallback.first, fallback.last = first, last
+                        fallback.depth = outcome.depth
+                        # Cohere 오류 정보 보존 — 폴백 성공으로 잠재우지 않는다.
+                        fallback.error = (f"cohere 미회수: "
+                                          f"{(outcome.error or '')[-200:]}")
+                        outcome = fallback
+                        warnings.append(
+                            f"청크 {first / chunking.RATE:.1f}~{last / chunking.RATE:.1f}초 "
+                            "Whisper 폴백 사용 — Cohere 재분할 한계 도달")
                 outcome.attempts = max(record.attempts, outcome.attempts)
                 outcomes.append(ChunkOutcome(
                     first=first, last=last, status=outcome.status, text=outcome.text,
                     segments=outcome.segments, error=outcome.error,
                     elapsed_sec=outcome.elapsed_sec, depth=outcome.depth,
-                    attempts=outcome.attempts))
+                    attempts=outcome.attempts, engine=outcome.engine))
                 if manifest is None:
                     continue
                 record.status = outcome.status
@@ -269,7 +317,8 @@ def transcribe_chunked(
                 record.attempts = outcome.attempts
                 if outcome.status == "ok":
                     record.result_sha256 = _save_chunk_result(
-                        results_dir, record.chunk_id, outcome.text, outcome.segments)
+                        results_dir, record.chunk_id, outcome.text, outcome.segments,
+                        outcome.engine)
                 manifest.save(manifest_path)
 
     # P16-02: 병합 경로를 하나로 통합 — sorted 직접 반환 금지.
@@ -337,11 +386,12 @@ def chunk_manifest_lite(index: int, first: int, last: int):
 
 
 def _save_chunk_result(results_dir: Path, chunk_id: str, text: str,
-                       segments: tuple[tuple[float, float, str], ...]) -> str:
+                       segments: tuple[tuple[float, float, str], ...],
+                       engine: str = "cohere") -> str:
     """청크 결과를 원자 저장하고 SHA-256을 반환한다(P16-04)."""
     import chunk_manifest as manifest_mod
 
-    payload = {"chunk_id": chunk_id, "text": text,
+    payload = {"chunk_id": chunk_id, "text": text, "engine": engine,
                "segments": [[s, e, t] for s, e, t in segments]}
     path = results_dir / f"{chunk_id}.json"
     manifest_mod.atomic_save_text(
@@ -359,7 +409,8 @@ def _load_chunk_result(path: Path, expected_sha: str):
         if manifest_mod.file_sha256(path) != expected_sha:
             return None
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data["text"], tuple((s, e, t) for s, e, t in data["segments"])
+        engine = data.get("engine", "cohere")  # 구버전 결과 파일 호환
+        return data["text"], tuple((s, e, t) for s, e, t in data["segments"]), engine
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
         return None
 

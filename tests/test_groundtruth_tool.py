@@ -18,6 +18,47 @@ def test_cer_empty_reference_counts_all_as_insert():
     assert d["cer"] is None and d["ins"] == len(gt.normalize("환각 텍스트"))
 
 
+def test_worksheet_roundtrip_to_score(tmp_path):
+    """P1.7 편의 — worksheet CSV를 채워 score에 곧바로 사용할 수 있다."""
+    import csv
+    samples = {"samples": [
+        {"id": "seg-000000", "start": 0.0, "end": 2.0, "class": "representative"},
+        {"id": "gap-000001", "start": 10.0, "end": 12.0, "class": "silence"},
+    ]}
+    out_csv = tmp_path / "worksheet.csv"
+    assert gt.write_worksheet(samples, out_csv) == 2
+    with out_csv.open(encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows[0]["text"] == "" and rows[1]["class"] == "silence"
+    # 사용자가 text를 채운 상태를 흉내 — score가 CSV를 읽는지 확인
+    rows[0]["text"] = "가나다"
+    filled = tmp_path / "filled.csv"
+    with filled.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    result = {"segment_list": [[0.0, 2.0, "가나다"]]}
+    report = gt.score_answers(gt.read_answers(filled), result)
+    assert report["quality"] == "SCORED" and report["answers"] == 1
+    assert report["per_segment"][0]["cer"] == 0.0
+
+
+def test_score_reports_timestamp_errors_and_hallucination():
+    """P1.7 보강 — 시작·종료 시각 오차와 무음 구간 환각 후보를 산출한다."""
+    result = {"segment_list": [[0.0, 2.0, "가나다"], [10.2, 12.4, "노이즈에서 환각"]]}
+    answers = [
+        {"id": "seg-000000", "start": 0.0, "end": 2.0, "class": "representative",
+         "text": "가나다"},
+        {"id": "gap-000001", "start": 10.0, "end": 12.0, "class": "silence",
+         "text": ""},  # 무음인데 모델 텍스트 존재 → 환각 후보
+    ]
+    report = gt.score_answers(answers, result)
+    per = report["per_segment"]
+    assert per[0]["start_err_sec"] == 0.0 and per[0]["end_err_sec"] == 0.0
+    assert report["hallucination_candidates"] == ["gap-000001"]
+    assert per[1]["start_err_sec"] == 0.2 and per[1]["end_err_sec"] == 0.4
+
+
 def test_samples_are_anonymous_and_classified():
     result = {
         "segments": [[0.0, 1.0, "짧은"], [10.0, 20.0, "일반 발화"],

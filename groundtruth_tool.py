@@ -7,6 +7,9 @@
       넣지 않는다 — 사람이 원음을 듣고 정답을 별도 파일로 채운다.
   play <wav> <start-sec>
       기본 플레이어로 원음을 열고 구간 시작 시각을 안내한다.
+  worksheet <samples.json> <out.csv>
+      표본을 검수 워크시트(CSV, BOM)로 내보낸다 — text 열만 채운다.
+      채운 CSV는 score 명령에 그대로 사용할 수 있다.
   score <answers.json> <chunked-result.json> <out-report.json>
       정답과 모델 세그먼트의 마이크로·구간별 CER, S/D/I, 발화 누락, 무음 구간
       텍스트(환각 후보), 반복을 산출한다. 정답이 비어 있으면 quality=NOT_TESTED.
@@ -141,9 +144,15 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
     for answer in answers:
         hyp = model_text(answer["start"], answer["end"])
         detail = cer_details(answer.get("text", ""), hyp)
+        # 타임스탬프 평가 — 정답 구간과 겹치는 모델 세그먼트의 시작·종료 오차(초)
+        overlaps = [(s, e) for s, e, _t in segments
+                    if s < answer["end"] + 0.5 and e > answer["start"] - 0.5]
+        start_err = round(overlaps[0][0] - answer["start"], 3) if overlaps else None
+        end_err = round(overlaps[-1][1] - answer["end"], 3) if overlaps else None
         details.append({"id": answer["id"], "class": answer.get("class", "?"),
                         "start": answer["start"], "end": answer["end"],
-                        "model": hyp, **detail})
+                        "model": hyp, "start_err_sec": start_err,
+                        "end_err_sec": end_err, **detail})
     scored = [d for d in details if d["cer"] is not None]
     ref_total = sum(d["ref_chars"] for d in scored)
     ops_total = sum(d["sub"] + d["del"] + d["ins"] for d in scored)
@@ -160,6 +169,10 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
         by_class.setdefault(d["class"], []).append(d["cer"])
     missing = [d["id"] for d in details
                if d["cer"] is not None and d["ref_chars"] > 0 and d["hyp_chars"] == 0]
+    # 환각 후보 — 무음 클래스 정답 구간에 모델 텍스트가 있으면 환각 의심(원음 대조 필요)
+    silence_answers = {a["id"]: a for a in answers if a.get("class") == "silence"}
+    hallucination = [d["id"] for d in details if d["id"] in silence_answers
+                     and normalize(d["model"])]
     repeats = 0
     seen_norm: dict[str, int] = {}
     for _s, _e, t in segments:
@@ -177,9 +190,39 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
         "cer_ci95": [round(boots[len(boots) // 20], 4), round(boots[-len(boots) // 20 - 1], 4)]
         if len(boots) >= 20 else None,
         "missing_utterances": missing,
+        "hallucination_candidates": hallucination,
         "repeated_texts": repeats,
         "per_segment": details,
     }
+
+
+def read_answers(path: Path) -> list[dict]:
+    """정답 파일 로드 — JSON 또는 worksheet CSV(빈 text 행 제외)."""
+    if path.suffix.lower() == ".csv":
+        import csv
+        with path.open(encoding="utf-8-sig", newline="") as fh:
+            return [{"id": row["id"], "start": float(row["start_sec"]),
+                     "end": float(row["end_sec"]), "class": row["class"],
+                     "text": row["text"].strip()}
+                    for row in csv.DictReader(fh) if row["text"].strip()]
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def write_worksheet(samples: dict, out_csv: Path) -> int:
+    """검수 워크시트(CSV) — id·시작·끝·클래스·재생 안내·빈 정답 열.
+
+    사용자가 엑셀 등에서 text 열만 채워 answers.json 변환 없이 score에 쓸 수 있게
+    UTF-8 BOM CSV로 저장한다. 반환값은 행 수.
+    """
+    rows = samples.get("samples", []) if isinstance(samples, dict) else samples
+    lines = ["id,start_sec,end_sec,class,play,text"]
+    for row in rows:
+        play = f"python groundtruth_tool.py play <wav> {row['start']}"
+        fields = [row["id"], str(row["start"]), str(row["end"]), row["class"], play, ""]
+        lines.append(",".join(fields))
+    # BOM — Excel의 UTF-8 CSV 인식용
+    out_csv.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    return len(rows)
 
 
 def main(argv: list[str]) -> int:
@@ -198,13 +241,19 @@ def main(argv: list[str]) -> int:
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"표본 {len(payload['samples'])}개 저장")
         return 0
+    if command == "worksheet":
+        samples = json.loads(Path(argv[2]).read_text(encoding="utf-8-sig"))
+        rows = write_worksheet(samples, Path(argv[3]))
+        print(f"워크시트 {rows}행 저장: {argv[3]} — text 열만 채워 score에 사용")
+        return 0
     if command == "play":
         import os
         os.startfile(argv[2])  # noqa: S606 — 기본 플레이어, 로컬 전용
         print(f"플레이어에서 {float(argv[3]):.2f}초로 이동하세요.")
         return 0
     if command == "score":
-        answers = json.loads(Path(argv[2]).read_text(encoding="utf-8-sig"))
+        # worksheet로 채운 CSV도 곧바로 채점 — 별도 변환 단계 없이 검수 완결.
+        answers = read_answers(Path(argv[2]))
         result = json.loads(Path(argv[3]).read_text(encoding="utf-8-sig"))
         report = score_answers(answers, result)
         Path(argv[4]).write_text(
