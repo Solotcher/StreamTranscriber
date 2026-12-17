@@ -216,9 +216,11 @@ def transcribe_chunked(
             durations = {r.chunk_id + ".wav": (r.last_sample - r.first_sample) / chunking.RATE
                          for r in pending}
             try:
+                # P16-08: 배치 1프로세스가 전체를 처리하므로 제한도 총 오디오 길이에 비례한다.
                 code = _run_cli_batch(batch_list, work, model, cli,
                                       cancel_event=cancel_event,
-                                      timeout_sec=timeout_per_chunk or 3600.0)
+                                      timeout_sec=timeout_per_chunk
+                                      or adapter.default_timeout_sec(sum(durations.values())))
             except adapter.CohereCancelled:
                 return _cancelled(plan, outcomes, overall_started)
             try:
