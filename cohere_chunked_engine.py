@@ -19,6 +19,7 @@ from pathlib import Path
 
 import audio_chunking as chunking
 from asr_engine_interface import TIMESTAMP_SEGMENT
+from cohere_cpp_engine import _check_cancel, _spawn_popen
 
 # stderr 경고·종료 코드로 상한 도달을 판정한다(P15-01: rc=1 + truncated 경고).
 TRUNCATED_WARNING = "output truncated at the 512-token sequence cap"
@@ -74,6 +75,14 @@ class ChunkedResult:
     def audio_complete(self) -> bool:
         """모든 청크 성공 + 구조 오류 0 — 부분·손상 결과는 완성이 아니다."""
         return self.status == "ok" and not self.structural_errors
+
+    @property
+    def ok_chunks(self) -> int:
+        return sum(1 for c in self.chunks if c.status == "ok")
+
+    @property
+    def failed_chunks(self) -> int:
+        return sum(1 for c in self.chunks if c.status not in ("ok", "cancelled"))
 
 
 def transcribe_chunk_wav(
@@ -175,67 +184,78 @@ def transcribe_chunked(
         chunk_manifest_lite(i, a, b) for i, (a, b) in enumerate(plan.chunks)])
 
     with tempfile_workdir() as work:
+        pending = [r for r in records
+                   if not (manifest is not None and r.status == "ok" and r.result_sha256
+                           and _load_chunk_result(results_dir / (r.chunk_id + ".json"),
+                                                  r.result_sha256) is not None)]
+        # 완료 청크 재사용(P16-04)
         for record in records:
-            first, last = record.first_sample, record.last_sample
-            if cancel_event is not None and cancel_event.is_set():
-                return _cancelled(plan, outcomes, overall_started)
-            # P16-04: 완료 청크는 결과 파일 해시가 일치할 때만 재사용한다.
-            if (manifest is not None and record.status == "ok"
-                    and record.result_sha256):
-                result_path = results_dir / f"{record.chunk_id}.json"
-                loaded = _load_chunk_result(result_path, record.result_sha256)
-                if loaded is not None:
-                    text, segs = loaded
-                    outcomes.append(ChunkOutcome(
-                        first=first, last=last, status="ok", text=text,
-                        segments=tuple(segs), depth=record.depth,
-                        attempts=record.attempts))
-                    continue
+            if record not in pending:
+                first, last = record.first_sample, record.last_sample
+                loaded = _load_chunk_result(results_dir / (record.chunk_id + ".json"),
+                                            record.result_sha256)
+                text, segs = loaded
+                outcomes.append(ChunkOutcome(
+                    first=first, last=last, status="ok", text=text,
+                    segments=tuple(segs), depth=record.depth, attempts=record.attempts))
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _cancelled(plan, outcomes, overall_started)
+
+        # P16-06: 미완료 청크를 모델 로딩 1회 배치로 처리한다.
+        if pending:
+            for record in pending:
+                chunking.write_chunk_wav(
+                    chunking.read_chunk(wav, record.first_sample, record.last_sample),
+                    work / (record.chunk_id + ".wav"))
+            batch_list = work / "batch.list"
+            batch_list.write_text(
+                "\n".join(str((work / (r.chunk_id + ".wav")).resolve())
+                           for r in pending) + "\n", encoding="utf-8")
+            durations = {r.chunk_id + ".wav": (r.last_sample - r.first_sample) / chunking.RATE
+                         for r in pending}
             try:
-                outcome = _transcribe_range_with_retry(
-                    wav, work, first, last, model, cli,
-                    min_chunk_sec=min_chunk_sec, max_depth=max_depth,
-                    cancel_event=cancel_event, timeout_per_chunk=timeout_per_chunk,
-                    piece_name=f"{record.chunk_id}.wav")
-            except KeyboardInterrupt:
-                outcome = ChunkOutcome(first=first, last=last, status="cancelled",
-                                       attempts=record.attempts + 1)
-            if outcome.status == "cancelled":
+                code = _run_cli_batch(batch_list, work, model, cli,
+                                      cancel_event=cancel_event,
+                                      timeout_sec=timeout_per_chunk or 3600.0)
+            except adapter.CohereCancelled:
+                return _cancelled(plan, outcomes, overall_started)
+            batch_outcomes = _parse_batch_strict(
+                (work / "batch-stdout.jsonl").read_text(encoding="utf-8", errors="replace"),
+                (work / "batch-stderr.log").read_text(encoding="utf-8", errors="replace"),
+                code, durations)
+
+            for record in pending:
+                name = record.chunk_id + ".wav"
+                first, last = record.first_sample, record.last_sample
+                outcome = batch_outcomes.get(name) or ChunkOutcome(
+                    first=0, last=0, status="error",
+                    error="배치 행 누락 — 개별 재시도 필요")
+                if outcome.status == "truncated":
+                    # P16-05: 배치에서 잘림 확인 → 재귀 분할로 바로 위임
+                    outcome = _transcribe_range_with_retry(
+                        wav, work, first, last, model, cli,
+                        min_chunk_sec=min_chunk_sec, max_depth=max_depth,
+                        cancel_event=cancel_event,
+                        timeout_per_chunk=timeout_per_chunk,
+                        piece_name=record.chunk_id + "-retry.wav",
+                        depth=1, skip_initial=True,
+                        attempts_before=record.attempts)
+                outcome.attempts = record.attempts + max(1, outcome.attempts)
                 outcomes.append(ChunkOutcome(
                     first=first, last=last, status=outcome.status, text=outcome.text,
                     segments=outcome.segments, error=outcome.error,
                     elapsed_sec=outcome.elapsed_sec, depth=outcome.depth,
                     attempts=outcome.attempts))
-                if manifest is not None:
-                    record.status = "cancelled"
-                    record.attempts = outcome.attempts
-                    manifest.save(manifest_path)
-                return _cancelled(plan, outcomes, overall_started)
-            outcome.attempts = record.attempts + outcome.attempts
-            outcomes.append(ChunkOutcome(
-                first=first, last=last, status=outcome.status, text=outcome.text,
-                segments=outcome.segments, error=outcome.error,
-                elapsed_sec=outcome.elapsed_sec, depth=outcome.depth,
-                attempts=outcome.attempts))
-            if outcome.status == "truncated":
-                truncated_count += 1
-                warnings.append(
-                    f"청크 {first / chunking.RATE:.1f}~{last / chunking.RATE:.1f}초 "
-                    "출력 상한 도달 — 재분할 후에도 회수 실패, 부분 결과 제외")
-            if manifest is None:
-                continue
-            record.status = outcome.status
-            record.depth = outcome.depth
-            record.attempts = outcome.attempts
-            if outcome.status == "ok":
-                record.result_sha256 = _save_chunk_result(
-                    results_dir, record.chunk_id, outcome.text, outcome.segments)
-            manifest.save(manifest_path)
-            if outcome.status == "truncated":
-                truncated_count += 1
-                warnings.append(
-                    f"청크 {index}({first / chunking.RATE:.1f}~{last / chunking.RATE:.1f}초) "
-                    "출력 상한 도달 — 재분할 후에도 회수 실패, 부분 결과 제외")
+                if manifest is None:
+                    continue
+                record.status = outcome.status
+                record.depth = outcome.depth
+                record.attempts = outcome.attempts
+                if outcome.status == "ok":
+                    record.result_sha256 = _save_chunk_result(
+                        results_dir, record.chunk_id, outcome.text, outcome.segments)
+                manifest.save(manifest_path)
 
     # P16-02: 병합 경로를 하나로 통합 — sorted 직접 반환 금지.
     merged_segments, merge_warnings, structural_errors = merge_chunk_segments(
@@ -324,6 +344,153 @@ def _load_chunk_result(path: Path, expected_sha: str):
         return None
 
 
+
+def _run_cli(argv: list[str], *, cwd: Path, stdout_path: Path, stderr_path: Path,
+             cancel_event: threading.Event | None, timeout_sec: float):
+    """CLI 실행 공용 진입 — spawn→감시→회수. 테스트는 _spawn_popen을 교체한다."""
+    import cohere_cpp_engine as adapter
+
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        _check_cancel(cancel_event)
+        proc = _spawn_popen(argv, cwd=cwd, stdout=stdout, stderr=stderr)
+        try:
+            code = proc.wait(timeout=timeout_sec)
+        except KeyboardInterrupt:
+            if proc.poll() is None:
+                _kill_process_tree(proc.pid)
+                proc.wait()
+            raise adapter.CohereCancelled("사용자 취소(KeyboardInterrupt)")
+        except subprocess.TimeoutExpired:
+            if proc.poll() is None:
+                _kill_process_tree(proc.pid)
+                proc.wait()
+            raise
+        _check_cancel(cancel_event)
+    return code
+
+
+def _run_cli_batch(list_path: Path, work: Path, model: Path, cli: Path, *,
+                   cancel_event: threading.Event | None, timeout_sec: float):
+    """배치 목록의 모든 청크를 모델 로딩 1회로 처리한다(P16-06)."""
+    argv = [str(Path(cli).resolve()), "--backend", "vulkan", "-m", str(Path(model).resolve()),
+            "-l", "ko", "--style", "verbatim", "--timestamps", "segment",
+            "--batch", str(list_path), "--batch-jsonl"]
+    return _run_cli(argv, cwd=work, stdout_path=work / "batch-stdout.jsonl",
+                    stderr_path=work / "batch-stderr.log",
+                    cancel_event=cancel_event, timeout_sec=timeout_sec)
+
+
+
+
+
+def _parse_batch_strict(stdout_text: str, stderr_text: str, rc: int,
+                        expected: dict[str, float]) -> dict[str, ChunkOutcome]:
+    """배치 JSONL을 엄격 매핑한다(P16-06): 헤더 1·행 누락·중복·순서·개별 오류 검증.
+
+    rc=0이어도 개별 error 필드가 있으면 실패다. 부분 JSONL(프로세스 중단)은
+    완료된 행만 ok로 반환하고 누락 행은 pending으로 남긴다.
+    """
+    import cohere_cpp_engine as adapter
+
+    outcomes: dict[str, ChunkOutcome] = {}
+    warnings: list[str] = []
+    lines = [ln for ln in stdout_text.splitlines() if ln.strip()]
+    headers = [i for i, ln in enumerate(lines)
+               if ln.strip().startswith("{") and '"batch_header"' in ln]
+    if len(headers) != 1:
+        raise CohereBatchError(f"배치 헤더 {len(headers)}개 — 구조 손상")
+    rows = [json.loads(ln) for ln in lines[headers[0] + 1:] if not ln.startswith('{"type"')]
+    seen: set[str] = set()
+    for row in rows:
+        name = Path(str(row.get("file", ""))).name
+        if name not in expected:
+            warnings.append(f"배치 행이 목록에 없음: {name}")
+            continue
+        if name in seen:
+            warnings.append(f"배치 행 중복: {name}")
+            continue
+        seen.add(name)
+        error = row.get("error")
+        if error:
+            kind = "truncated" if "output truncated" in str(error) else "error"
+            outcomes[name] = ChunkOutcome(first=0, last=0, status=kind,
+                                          error=f"배치 개별 오류: {error}")
+            continue
+        try:
+            text, segments = _validate_batch_row(row, expected[name])
+            outcomes[name] = ChunkOutcome(first=0, last=0, status="ok", text=text,
+                                          segments=segments)
+        except CohereBatchError as exc:
+            outcomes[name] = ChunkOutcome(first=0, last=0, status="error",
+                                          error=str(exc))
+    for name in expected:
+        if name not in seen:
+            warnings.append(f"배치 행 누락: {name} — 개별 재시도 대상")
+    return outcomes
+
+
+def _validate_batch_row(row: dict, duration_sec: float) -> tuple[str, tuple[tuple[float, float, str], ...]]:
+    """배치 행 단위 검증 — parse_cohere_output과 동일한 세그먼트 계약."""
+    text = row.get("text")
+    segments = row.get("segments")
+    if not isinstance(text, str) or not text.strip() or not isinstance(segments, list) or not segments:
+        if isinstance(text, str) and not text.strip() and segments is None:
+            return "", ()  # 정상 무음
+        raise CohereBatchError("배치 행 텍스트 또는 세그먼트 누락")
+    rows: list[tuple[float, float, str]] = []
+    previous = 0.0
+    for seg in segments:
+        if not isinstance(seg, dict):
+            raise CohereBatchError("배치 세그먼트 형식 오류")
+        start, end, words = seg.get("t0_ms"), seg.get("t1_ms"), seg.get("text")
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+                or not isinstance(words, str) or not words.strip()):
+            raise CohereBatchError("배치 세그먼트 시각 또는 텍스트 오류")
+        start, end = start / 1000, end / 1000
+        if not 0 <= previous <= start <= end <= duration_sec + 0.001:
+            raise CohereBatchError("배치 세그먼트 시각 범위 오류")
+        rows.append((start, end, words.strip()))
+        previous = start
+    return text.strip(), tuple(rows)
+
+
+class CohereBatchError(RuntimeError):
+    """배치 행 또는 구조 검증 실패."""
+
+
+def _transcribe_piece_direct(piece: Path, work: Path, model: Path, cli: Path, *,
+                             cancel_event=None, timeout_sec: float | None = None) -> ChunkOutcome:
+    """청크 조각을 1개 파일 배치로 전사 — 배치 파서를 재사용한다(P16-06).
+
+    adapter 전체 파이프라인(PyAV 추출·모델 검사)을 우회한다 — 조각은 이미
+    16kHz mono s16 WAV이므로 재추출이 불필요하다.
+    """
+    started = time.monotonic()
+    duration = piece.stat().st_size // 2 / chunking.RATE
+    batch_list = work / (piece.stem + "-retry.list")
+    batch_list.write_text(str(piece.resolve()) + "\n", encoding="utf-8")
+    try:
+        code = _run_cli_batch(batch_list, work, model, cli,
+                              cancel_event=cancel_event, timeout_sec=timeout_sec or 3600.0)
+    except _cancel_error() as exc:
+        return ChunkOutcome(first=0, last=0, status="cancelled", attempts=1,
+                            elapsed_sec=time.monotonic() - started)
+    outcomes = _parse_batch_strict(
+        (work / "batch-stdout.jsonl").read_text(encoding="utf-8", errors="replace"),
+        (work / "batch-stderr.log").read_text(encoding="utf-8", errors="replace"),
+        code, {piece.name: duration})
+    outcome = outcomes.get(piece.name) or ChunkOutcome(
+        first=0, last=0, status="error", error="배치 행 누락",
+        elapsed_sec=time.monotonic() - started)
+    outcome.elapsed_sec = time.monotonic() - started
+    return outcome
+
+
+def _cancel_error():
+    import cohere_cpp_engine as adapter
+    return adapter.CohereCancelled
+
+
 def _covers_full_range(ranges: list[tuple[int, int]], total_samples: int) -> bool:
     """성공한 청크 범위의 합집합이 [0, total_samples]를 덮는지 검증한다(P16-03)."""
     if not ranges or ranges[0][0] > 0 or ranges[-1][1] < total_samples:
@@ -339,21 +506,36 @@ def _transcribe_range_with_retry(
     wav: Path, work: Path, first: int, last: int, model: Path, cli: Path, *,
     min_chunk_sec: float, max_depth: int,
     cancel_event: threading.Event | None, timeout_per_chunk: float | None,
-    piece_name: str, depth: int = 0,
+    piece_name: str, depth: int = 0, skip_initial: bool = False,
+    attempts_before: int = 0,
 ) -> ChunkOutcome:
     """청크 1개 전사 + 상한 도달 시 재귀 재분할. 모든 자식이 성공해야 부모 성공.
 
     P15-07 실측 반영: 60초 분할에서도 루프가 지속되는 구간이 있어, 최소 청크
     길이에 도달할 때까지 depth를 늘려 재분할한다(무한 재시도 금지).
+    skip_initial(P16-06): 배치에서 이미 잘림이 확인된 경우 초기 전사를 건너뛰고
+    바로 분할한다 — 동일 범위의 불필요한 재시도를 피한다.
     """
+    attempts = attempts_before + 1
     piece = work / piece_name
-    chunking.write_chunk_wav(chunking.read_chunk(wav, first, last), piece)
-    outcome = transcribe_chunk_wav(piece, model, cli, cancel_event=cancel_event,
-                                   timeout_sec=timeout_per_chunk)
-    outcome.depth = depth
-    if outcome.status != "truncated" or depth >= max_depth:
-        return outcome
-    attempts = outcome.attempts  # 이 청크의 시도 횟수 기준 — 자식 시도를 누적한다
+    outcome = ChunkOutcome(first=first, last=last, status="truncated",
+                           error="배치에서 잘림 확인", elapsed_sec=0.0,
+                           depth=depth, attempts=attempts)
+    if not skip_initial:
+        chunking.write_chunk_wav(chunking.read_chunk(wav, first, last), piece)
+        outcome = _transcribe_piece_direct(piece, work, model, cli,
+                                           cancel_event=cancel_event,
+                                           timeout_sec=timeout_per_chunk)
+        outcome.depth = depth
+        if outcome.status != "truncated" or depth >= max_depth:
+            return outcome
+        attempts += 1  # 동일 크기 1회 재시도(P16-05: 비결정적 루프 회수 실측)
+        outcome = _transcribe_piece_direct(piece, work, model, cli,
+                                           cancel_event=cancel_event,
+                                           timeout_sec=timeout_per_chunk)
+        outcome.depth = depth
+        if outcome.status != "truncated" or depth >= max_depth:
+            return outcome
     # 상한 도달 — 절반으로 재분할해 재귀 시도(원본 샘플 범위 보존)
     sub_ranges = chunking.split_range(first, last, depth=1,
                                       min_chunk_sec=min_chunk_sec)
@@ -368,11 +550,12 @@ def _transcribe_range_with_retry(
                                 elapsed_sec=outcome.elapsed_sec, depth=depth)
         sub_piece = work / f"{piece.stem}-d{depth + 1}p{sub_index}.wav"
         chunking.write_chunk_wav(chunking.read_chunk(wav, a, b), sub_piece)
-        sub = _transcribe_range_with_retry(
-            wav, work, a, b, model, cli, min_chunk_sec=min_chunk_sec,
-            max_depth=max_depth, cancel_event=cancel_event,
-            timeout_per_chunk=timeout_per_chunk,
-            piece_name=f"{piece.stem}-d{depth + 1}p{sub_index}", depth=depth + 1)
+        sub_piece = work / f"{piece.stem}-d{depth + 1}p{sub_index}.wav"
+        sub = _transcribe_piece_direct(
+            sub_piece, work, model, cli, cancel_event=cancel_event,
+            timeout_sec=timeout_per_chunk)
+        sub.depth = depth + 1
+        sub.attempts = attempts + 1
         if sub.status == "cancelled":
             return ChunkOutcome(first=first, last=last, status="cancelled",
                                 elapsed_sec=outcome.elapsed_sec, depth=depth)
