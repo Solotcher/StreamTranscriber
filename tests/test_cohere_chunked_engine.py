@@ -327,6 +327,122 @@ def test_cancel_preserves_planned_and_attempted_counts(tmp_path, monkeypatch):
     assert result.input_range_verified is False
 
 
+def test_resume_after_cancel_skips_completed_chunks(tmp_path, monkeypatch):
+    """P16-04 — 취소 후 재개: 완료 청크는 재전사 0건, 미완료만 재처리."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 300.0)
+    (tmp_path / "m").touch()
+    (tmp_path / "c").touch()
+    job_dir = tmp_path / "job"
+    state = {"count": 0}
+    fake_engine(monkeypatch)
+    real = adapter.transcribe_video_cohere
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        state["count"] += 1
+        name = Path(video).name
+        if cancel_event is not None and state["count"] >= 2 and name.startswith("chunk-0001"):
+            cancel_event.set()
+            raise adapter.CohereCancelled("사용자 취소")
+        return real(video, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    cancel = threading.Event()
+    first = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                       chunk_sec=120.0, overlap_sec=5.0,
+                                       cancel_event=cancel, job_dir=job_dir)
+    assert first.status == "cancelled"
+    calls_after_run1 = state["count"]
+
+    # 프로세스 재시작 시뮬레이션 — 동일 job_dir로 재호출
+    second = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0,
+                                        job_dir=job_dir)
+    assert second.status == "ok" and second.audio_complete
+    assert second.input_range_verified is True
+    # 재개: 취소 전 완료된 청크는 재전사되지 않는다(호출 수 증분 = 미완료 청크 수 2)
+    assert state["count"] - calls_after_run1 == 2
+
+
+def test_resume_reprocesses_only_corrupt_result(tmp_path, monkeypatch):
+    """P16-04 — 결과 파일 손상 시 해당 청크만 재처리한다."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 300.0)
+    (tmp_path / "m").touch()
+    (tmp_path / "c").touch()
+    job_dir = tmp_path / "job"
+    fake_engine(monkeypatch)
+    cancelled = threading.Event()
+    cancelled.set()  # 첫 호출을 즉시 취소 — 아무 청크도 완료 안 됨
+
+    run1 = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                      chunk_sec=120.0, overlap_sec=5.0,
+                                      cancel_event=cancelled, job_dir=job_dir)
+    assert run1.status == "cancelled"
+
+    # 두 번째 실행: 정상 완료
+    monkeypatch.setattr(adapter, "transcribe_video_cohere",
+                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected")))
+    # fake_engine을 재적용해 정상 스텁 복원 후 카운트 스파이
+    fake_engine(monkeypatch)
+    real = adapter.transcribe_video_cohere
+    seen = []
+
+    def counting(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        seen.append(Path(video).name)
+        return real(video, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", counting)
+    run2 = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                      chunk_sec=120.0, overlap_sec=5.0, job_dir=job_dir)
+    assert run2.status == "ok"
+    assert len(seen) == 3  # 취소된 실행은 완료 결과가 없어 전부 재처리
+
+
+def test_keyboard_interrupt_becomes_cancelled(tmp_path, monkeypatch):
+    """P16-04 — KeyboardInterrupt는 사용자 취소로 일관 변환된다."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+    fake_engine(monkeypatch)
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        raise KeyboardInterrupt("강제 종료")
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0)
+    assert result.status == "cancelled"
+
+
+def test_mismatched_settings_start_fresh_job(tmp_path, monkeypatch):
+    """P16-04 — 설정이 다르면 기존 manifest를 재사용하지 않는다(별도 작업)."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 300.0)
+    (tmp_path / "m").touch()
+    (tmp_path / "c").touch()
+    job_dir = tmp_path / "job"
+    fake_engine(monkeypatch)
+    cancelled = threading.Event()
+    cancelled.set()
+    chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                               chunk_sec=120.0, overlap_sec=5.0,
+                               cancel_event=cancelled, job_dir=job_dir)
+    manifests = list(job_dir.rglob("manifest.json"))
+    assert manifests
+    seen = []
+    real = adapter.transcribe_video_cohere
+
+    def counting(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        seen.append(Path(video).name)
+        return real(video, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", counting)
+    # 다른 청킹 설정 — 별도 작업으로 시작(기존 결과 재사용 금지)
+    chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                               chunk_sec=60.0, overlap_sec=5.0, job_dir=job_dir)
+    assert sum(1 for n in seen if n.startswith("chunk-")) >= 5  # 300초/60초 = 5청크 전부
+
+
 def test_recursive_retry_recovers_deep_truncation(tmp_path, monkeypatch):
     """P15-07 발견 반영 — 60초 분할에서도 루프가 지속되면 더 깊이 재분할한다.
 

@@ -6,6 +6,8 @@ cohere_cpp_engine의 단일 실행 경로를 보존하고, 이 모듈은 청크 
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import threading
 import tempfile
@@ -114,6 +116,7 @@ def transcribe_chunked(
     max_depth: int = chunking.DEFAULT_MAX_DEPTH,
     cancel_event: threading.Event | None = None,
     timeout_per_chunk: float | None = None,
+    job_dir: Path | None = None,
 ) -> ChunkedResult:
     """전체 WAV를 청크로 나눠 순차 전사하고 시간축을 복원한다.
 
@@ -122,36 +125,115 @@ def transcribe_chunked(
     - 어떤 발화 구간도 청크 생성 과정에서 삭제하지 않는다.
     """
     import cohere_cpp_engine as adapter
+    import chunk_manifest as manifest_mod
 
     overall_started = time.monotonic()
     plan = chunking.plan_file(wav, chunk_sec=chunk_sec, overlap_sec=overlap_sec)
-    adapter.verify_model(model, cancel_event)
+    _, model_sha = adapter.verify_model(model, cancel_event)
+
+    manifest = None
+    manifest_path = None
+    results_dir = None
+    if job_dir is not None:
+        # P16-04: 작업 식별자에 입력·모델·CLI 해시와 청킹 설정 전체를 포함한다.
+        input_sha = manifest_mod.file_sha256(wav)
+        cli_sha = manifest_mod.file_sha256(cli)
+        identity = dict(
+            input_sha256=input_sha, total_samples=plan.total_samples,
+            cli_sha256=cli_sha, model_sha256=model_sha,
+            model_id="cohere-transcribe-2.0", model_revision=model_sha[:12],
+            quantization="Q8_0", language="ko", style="verbatim", timestamps="segment",
+            chunk_sec=chunk_sec, overlap_sec=overlap_sec,
+            min_chunk_sec=min_chunk_sec, max_depth=max_depth,
+            merge_schema=manifest_mod.MERGE_SCHEMA_VERSION)
+        job_key = hashlib.sha256(
+            json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        job_path = Path(job_dir) / job_key
+        job_path.mkdir(parents=True, exist_ok=True)
+        manifest_mod.atomic_save_text(
+            job_path / "identity.json",
+            json.dumps(identity, ensure_ascii=False, indent=2))
+        results_dir = job_path / "results"
+        results_dir.mkdir(exist_ok=True)
+        manifest_path = job_path / "manifest.json"
+        manifest = manifest_mod.load_and_validate(
+            manifest_path, input_sha256=input_sha, engine_id="transcribe.cpp-vulkan",
+            model_id="cohere-transcribe-2.0", model_revision=model_sha[:12],
+            quantization="Q8_0", chunk_sec=chunk_sec, overlap_sec=overlap_sec)
+        if manifest is None:
+            # 입력 해시는 이미 계산됐으므로 build에서 취소 검사를 반복하지 않는다 —
+            # 취소 직후에도 manifest가 저장돼 재개가 가능해야 한다(P16-04).
+            manifest = manifest_mod.build_manifest(
+                wav, engine_id="transcribe.cpp-vulkan",
+                model_id="cohere-transcribe-2.0", model_revision=model_sha[:12],
+                quantization="Q8_0", chunk_sec=chunk_sec, overlap_sec=overlap_sec,
+                chunk_ranges=list(plan.chunks), input_sha256=input_sha)
+            manifest.save(manifest_path)
 
     outcomes: list[ChunkOutcome] = []
     warnings: list[str] = []
     truncated_count = 0
 
+    records = (manifest.chunks if manifest is not None else [
+        chunk_manifest_lite(i, a, b) for i, (a, b) in enumerate(plan.chunks)])
+
     with tempfile_workdir() as work:
-        for index, (first, last) in enumerate(plan.chunks):
+        for record in records:
+            first, last = record.first_sample, record.last_sample
             if cancel_event is not None and cancel_event.is_set():
                 return _cancelled(plan, outcomes, overall_started)
-            outcome = _transcribe_range_with_retry(
-                wav, work, first, last, model, cli,
-                min_chunk_sec=min_chunk_sec, max_depth=max_depth,
-                cancel_event=cancel_event, timeout_per_chunk=timeout_per_chunk,
-                piece_name=f"chunk-{index:04d}.wav")
+            # P16-04: 완료 청크는 결과 파일 해시가 일치할 때만 재사용한다.
+            if (manifest is not None and record.status == "ok"
+                    and record.result_sha256):
+                result_path = results_dir / f"{record.chunk_id}.json"
+                loaded = _load_chunk_result(result_path, record.result_sha256)
+                if loaded is not None:
+                    text, segs = loaded
+                    outcomes.append(ChunkOutcome(
+                        first=first, last=last, status="ok", text=text,
+                        segments=tuple(segs), depth=record.depth,
+                        attempts=record.attempts))
+                    continue
+            try:
+                outcome = _transcribe_range_with_retry(
+                    wav, work, first, last, model, cli,
+                    min_chunk_sec=min_chunk_sec, max_depth=max_depth,
+                    cancel_event=cancel_event, timeout_per_chunk=timeout_per_chunk,
+                    piece_name=f"{record.chunk_id}.wav")
+            except KeyboardInterrupt:
+                outcome = ChunkOutcome(first=first, last=last, status="cancelled",
+                                       attempts=record.attempts + 1)
             if outcome.status == "cancelled":
                 outcomes.append(ChunkOutcome(
                     first=first, last=last, status=outcome.status, text=outcome.text,
                     segments=outcome.segments, error=outcome.error,
                     elapsed_sec=outcome.elapsed_sec, depth=outcome.depth,
                     attempts=outcome.attempts))
+                if manifest is not None:
+                    record.status = "cancelled"
+                    record.attempts = outcome.attempts
+                    manifest.save(manifest_path)
                 return _cancelled(plan, outcomes, overall_started)
+            outcome.attempts = record.attempts + outcome.attempts
             outcomes.append(ChunkOutcome(
                 first=first, last=last, status=outcome.status, text=outcome.text,
                 segments=outcome.segments, error=outcome.error,
                 elapsed_sec=outcome.elapsed_sec, depth=outcome.depth,
                 attempts=outcome.attempts))
+            if outcome.status == "truncated":
+                truncated_count += 1
+                warnings.append(
+                    f"청크 {first / chunking.RATE:.1f}~{last / chunking.RATE:.1f}초 "
+                    "출력 상한 도달 — 재분할 후에도 회수 실패, 부분 결과 제외")
+            if manifest is None:
+                continue
+            record.status = outcome.status
+            record.depth = outcome.depth
+            record.attempts = outcome.attempts
+            if outcome.status == "ok":
+                record.result_sha256 = _save_chunk_result(
+                    results_dir, record.chunk_id, outcome.text, outcome.segments)
+            manifest.save(manifest_path)
             if outcome.status == "truncated":
                 truncated_count += 1
                 warnings.append(
@@ -206,6 +288,43 @@ def transcribe_chunked(
         input_range_verified=input_range_verified,
         inference_complete=inference_complete, output_valid=output_valid,
         quality_status="NOT_TESTED")
+
+
+
+def chunk_manifest_lite(index: int, first: int, last: int):
+    """manifest 미사용 경로의 순회 호환용 최소 레코드."""
+    from chunk_manifest import ChunkRecord
+    return ChunkRecord(chunk_id=f"chunk-{index:04d}", first_sample=first,
+                       last_sample=last, start_sec=first / chunking.RATE,
+                       end_sec=last / chunking.RATE)
+
+
+def _save_chunk_result(results_dir: Path, chunk_id: str, text: str,
+                       segments: tuple[tuple[float, float, str], ...]) -> str:
+    """청크 결과를 원자 저장하고 SHA-256을 반환한다(P16-04)."""
+    import chunk_manifest as manifest_mod
+
+    payload = {"chunk_id": chunk_id, "text": text,
+               "segments": [[s, e, t] for s, e, t in segments]}
+    path = results_dir / f"{chunk_id}.json"
+    manifest_mod.atomic_save_text(
+        path, json.dumps(payload, ensure_ascii=False, indent=2))
+    return manifest_mod.file_sha256(path)
+
+
+def _load_chunk_result(path: Path, expected_sha: str):
+    """결과 파일을 해시까지 검증해 로드한다 — 손상 시 None(재처리 대상)."""
+    import chunk_manifest as manifest_mod
+
+    if not path.is_file():
+        return None
+    try:
+        if manifest_mod.file_sha256(path) != expected_sha:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data["text"], tuple((s, e, t) for s, e, t in data["segments"])
+    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        return None
 
 
 def _covers_full_range(ranges: list[tuple[int, int]], total_samples: int) -> bool:
