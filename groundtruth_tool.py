@@ -28,6 +28,16 @@ RATE = 16000
 CLASSES = ("silence", "boundary", "recovery", "short", "dense", "representative")
 
 
+def _segment_rows(result: dict) -> list[list]:
+    """결과 JSON에서 세그먼트 행을 안전하게 꺼낸다 — segment_list 우선, 개수 필드 무시."""
+    for key in ("segment_list", "segments"):
+        rows = result.get(key)
+        if isinstance(rows, list) and all(
+                isinstance(row, (list, tuple)) and len(row) == 3 for row in rows):
+            return [list(row) for row in rows]
+    return []
+
+
 def normalize(text: str) -> str:
     """CER용 정규화 — NFKC 후 한글·영문·숫자만 남기고 공백·문장부호를 제거한다."""
     out = []
@@ -59,7 +69,7 @@ def cer_details(reference: str, hypothesis: str) -> dict:
 
 def _candidates(result: dict) -> dict[str, list[dict]]:
     """클래스별 후보 구간을 모은다 — 표본 선택 기준을 코드로 고정한다."""
-    segments = [list(s) for s in result.get("segments", [])]
+    segments = _segment_rows(result)
     chunks = result.get("chunks", [])
     recovery_ranges = [(c["first"] / RATE, c["last"] / RATE)
                        for c in chunks if c.get("depth", 0) > 0 and c["status"] == "ok"]
@@ -121,7 +131,7 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
     if not answers:
         return {"quality": "NOT_TESTED",
                 "note": "사람이 확인한 정답이 없다 — 수치 산출 불가(미검증)."}
-    segments = [list(s) for s in result.get("segments", [])]
+    segments = _segment_rows(result)
 
     def model_text(start: float, end: float) -> str:
         rows = [t for s, e, t in segments if s < end + 0.5 and e > start - 0.5]
@@ -173,6 +183,9 @@ def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
 
 
 def main(argv: list[str]) -> int:
+    # Windows 콘솔(cp949)에서 한글·특수문자 출력이 깨지지 않게 한다.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if len(argv) < 3:
         print(__doc__)
         return 2
