@@ -599,9 +599,11 @@ def _transcribe_range_with_retry(
                                 elapsed_sec=outcome.elapsed_sec, depth=depth)
         if sub.status != "ok":
             # 자식 실패 → 부모 성공 아님. 부분 출력을 완성으로 쓰지 않는다.
+            # attempts: 부모 누적치를 전파한다 — 재시도 회계가 자식 실패에서 사라지지 않게.
             return ChunkOutcome(first=first, last=last, status=sub.status,
                                 error=f"재분할 실패(부분 {sub_index}): {sub.error}",
-                                elapsed_sec=outcome.elapsed_sec, depth=sub.depth)
+                                elapsed_sec=outcome.elapsed_sec, depth=sub.depth,
+                                attempts=attempts)
         # P16-01: 자식의 상대 시각을 부모 범위 시작 기준으로 환산한다 — 최상위에서만
         # 원본 오프셋을 한 번 더 적용하므로, 여기서 (a-first)/RATE를 정확히 한 번 적용.
         child_offset = (a - first) / chunking.RATE
