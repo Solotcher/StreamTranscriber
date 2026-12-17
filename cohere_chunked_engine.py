@@ -38,21 +38,27 @@ class ChunkOutcome:
 
 @dataclass
 class ChunkedResult:
-    """청킹 전사 최종 결과 — 부분 결과 여부를 명시한다."""
+    """청킹 전사 최종 결과 — 부분 결과 여부를 명시한다.
+
+    segments는 병합·중복 정렬이 끝난 게시 후보다. raw_segments는 오프셋만 적용한
+    병합 전 원본이며(P16-02), structural_errors가 있으면 status는 절대 ok가 아니다.
+    """
 
     status: str  # "ok" | "incomplete" | "cancelled"
     duration_sec: float
-    segments: tuple[tuple[float, float, str], ...] = ()  # 원본 시간축(초)
+    segments: tuple[tuple[float, float, str], ...] = ()  # 원본 시간축(초), 병합 후
     full_text: str = ""
     chunks: tuple[ChunkOutcome, ...] = field(default_factory=tuple)
     warnings: tuple[str, ...] = field(default_factory=tuple)
     truncated_chunks: int = 0
     elapsed_sec: float = 0.0
+    raw_segments: tuple[tuple[float, float, str], ...] = ()  # 오프셋만 적용, 병합 전
+    structural_errors: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def audio_complete(self) -> bool:
-        """모든 청크가 성공했을 때만 True — 부분 결과는 완성이 아니다."""
-        return self.status == "ok"
+        """모든 청크 성공 + 구조 오류 0 — 부분·손상 결과는 완성이 아니다."""
+        return self.status == "ok" and not self.structural_errors
 
 
 def transcribe_chunk_wav(
@@ -109,7 +115,6 @@ def transcribe_chunked(
     adapter.verify_model(model, cancel_event)
 
     outcomes: list[ChunkOutcome] = []
-    final_segments: list[tuple[float, float, str]] = []
     warnings: list[str] = []
     truncated_count = 0
 
@@ -128,26 +133,36 @@ def transcribe_chunked(
                 first=first, last=last, status=outcome.status, text=outcome.text,
                 segments=outcome.segments, error=outcome.error,
                 elapsed_sec=outcome.elapsed_sec, depth=outcome.depth))
-            offset = first / chunking.RATE
-            if outcome.status == "ok":
-                final_segments.extend(
-                    (round(s + offset, 3), round(e + offset, 3), t)
-                    for s, e, t in outcome.segments)
-            elif outcome.status == "truncated":
+            if outcome.status == "truncated":
                 truncated_count += 1
                 warnings.append(
                     f"청크 {index}({first / chunking.RATE:.1f}~{last / chunking.RATE:.1f}초) "
                     "출력 상한 도달 — 재분할 후에도 회수 실패, 부분 결과 제외")
 
+    # P16-02: 병합 경로를 하나로 통합 — sorted 직접 반환 금지.
+    merged_segments, merge_warnings, structural_errors = merge_chunk_segments(
+        outcomes, total_sec=plan.total_sec)
+    warnings.extend(merge_warnings)
+    warnings.extend(structural_errors)
+    raw_segments: list[tuple[float, float, str]] = []
+    for o in outcomes:
+        if o.status == "ok":
+            offset = o.first / chunking.RATE
+            raw_segments.extend((round(s + offset, 3), round(e + offset, 3), t)
+                                for s, e, t in o.segments)
+    raw_segments.sort(key=lambda row: (row[0], row[1]))
     failed = [o for o in outcomes if o.status not in ("ok",)]
     status = "ok" if not failed else ("cancelled" if any(o.status == "cancelled" for o in failed) else "incomplete")
+    if structural_errors:
+        status = "incomplete"  # 구조 오류는 완성으로 게시 금지
     return ChunkedResult(
         status=status, duration_sec=plan.total_sec,
-        segments=tuple(sorted(final_segments)),
-        full_text=" ".join(t for _, _, t in sorted(final_segments)),
+        segments=tuple(sorted(merged_segments)),
+        full_text=" ".join(t for _, _, t in sorted(merged_segments)),
         chunks=tuple(outcomes), warnings=tuple(warnings),
         truncated_chunks=truncated_count,
-        elapsed_sec=time.monotonic() - overall_started)
+        elapsed_sec=time.monotonic() - overall_started,
+        raw_segments=tuple(raw_segments), structural_errors=tuple(structural_errors))
 
 
 def _transcribe_range_with_retry(
@@ -232,16 +247,18 @@ def tempfile_workdir():
 
 
 def merge_chunk_segments(chunks: list[ChunkOutcome], *, total_sec: float) -> tuple[
-        tuple[tuple[float, float, str], ...], list[str]]:
-    """청크 세그먼트를 원본 시간축으로 병합한다(P15-04 병합 규칙).
+        tuple[tuple[float, float, str], ...], list[str], list[str]]:
+    """청크 세그먼트를 원본 시간축으로 병합한다(P16-02 엄격 계약).
 
-    - 오프셋 적용 후 모든 값은 유한하고 0<=시작<=종료<=전체 길이여야 한다(1ms 반올림 허용).
-    - 겹침 구간(청크 경계)에서 같은 발화가 두 청크에 나오면 시각·문자열 유사도로 정렬해
-      하나만 남긴다. 텍스트가 같다는 이유만으로 반복 발화를 제거하지 않는다 — 겹침
-      구간에서만 중복을 판단하고, 판단 근거를 warnings에 남긴다.
-    - 시간축 역행·범위 초과는 경고로 기록하고 해당 세그먼트는 제외한다(임의 보정 금지).
+    - 오프셋 적용 후 모든 값은 유한해야 하고, 시작>종료(역행)·1ms 허용을 초과하는
+      범위 초과는 구조 오류로 반환한다 — 클램핑으로 감추지 않는다.
+    - 중복 정렬은 서로 다른 청크의 원본 겹침 구간으로만 수행한다. 같은 청크 내부
+      반복, 겹침 외 반복, 진짜 반복 발언은 제거하지 않는다. 텍스트가 다르면 충돌로
+      양쪽을 보존한다.
+    - 구조 오류가 있으면 merged는 빈 튜플이고 errors에 좌표를 남긴다 — 완성 게시 금지.
     """
     warnings: list[str] = []
+    errors: list[str] = []
     placed: list[tuple[float, float, str]] = []
     for chunk in chunks:
         if chunk.status != "ok":
@@ -251,14 +268,21 @@ def merge_chunk_segments(chunks: list[ChunkOutcome], *, total_sec: float) -> tup
             s, e, text = row
             start, end = round(s + offset, 3), round(e + offset, 3)
             if not (math.isfinite(start) and math.isfinite(end)):
-                warnings.append(f"유한하지 않은 시각 제외: {start}, {end}")
+                errors.append(f"샘플 {chunk.first}~{chunk.last}: 유한하지 않은 시각 {start}, {end}")
+                continue
+            tolerance = 0.001  # 엔진 ms 반올림 허용(P15-01 계약)
+            if start < -tolerance or end > total_sec + tolerance:
+                errors.append(f"샘플 {chunk.first}~{chunk.last}: 원본 범위 초과 {start}~{end} "
+                              f"(전체 {total_sec:.3f}초)")
                 continue
             if start > end:
-                warnings.append(f"시간축 역행 제외: {start} > {end}")  # 클램프로 숨기지 않는다
+                errors.append(f"샘플 {chunk.first}~{chunk.last}: 시간축 역행 {start} > {end}")
                 continue
-            start = max(0.0, min(start, total_sec + 0.001))
-            end = max(start, min(end, total_sec + 0.001))
+            start, end = max(0.0, start), min(end, total_sec)
             placed.append((start, end, text))
+
+    if errors:
+        return (), tuple(warnings), errors
 
     placed.sort(key=lambda row: (row[0], row[1]))
     merged: list[tuple[float, float, str]] = []
@@ -268,16 +292,15 @@ def merge_chunk_segments(chunks: list[ChunkOutcome], *, total_sec: float) -> tup
             merged.append((start, end, text))
             continue
         prev_start, prev_end, prev_text = merged[-1]
-        # 겹침 구간: 이전 세그먼트와 시각이 겹치고 문자열이 유사하면 같은 발화로 본다.
         overlap = min(prev_end, end) - max(prev_start, start)
         if overlap > 0.05 and _text_similarity(prev_text, text) >= 0.85:
             overlap_removed += 1
-            merged[-1] = (prev_start, max(prev_end, end), prev_text)  # 더 긴 종료 유지
+            merged[-1] = (prev_start, max(prev_end, end), prev_text)
             continue
         merged.append((start, end, text))
     if overlap_removed:
         warnings.append(f"겹침 구간 중복 발화 {overlap_removed}건 정렬 병합")
-    return tuple(merged), warnings
+    return tuple(merged), warnings, errors
 
 
 def _text_similarity(a: str, b: str) -> float:

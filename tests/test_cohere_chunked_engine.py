@@ -149,8 +149,8 @@ def test_merge_merges_duplicate_overlap_speech():
         chunked.ChunkOutcome(first=int(115 * 16000), last=int(130 * 16000), status="ok",
                              segments=((1.5, 3.5, "청크 경계 문장입니다"),)),
     ]
-    merged, warnings = chunked.merge_chunk_segments(chunks, total_sec=130.0)
-    assert len(merged) == 1  # 겹침 중복 제거
+    merged, warnings, errors = chunked.merge_chunk_segments(chunks, total_sec=130.0)
+    assert not errors and len(merged) == 1  # 겹침 중복 제거
     assert any("중복" in w for w in warnings)
 
 
@@ -160,8 +160,8 @@ def test_merge_keeps_repeated_utterance_outside_overlap():
         chunked.ChunkOutcome(first=0, last=int(120 * 16000), status="ok",
                              segments=((10.0, 12.0, "같은 말"), (20.0, 22.0, "같은 말"))),
     ]
-    merged, _ = chunked.merge_chunk_segments(chunks, total_sec=130.0)
-    assert len(merged) == 2  # 반복 발화 보존
+    merged, _, errors = chunked.merge_chunk_segments(chunks, total_sec=130.0)
+    assert not errors and len(merged) == 2  # 반복 발화 보존
 
 
 def test_merge_keeps_both_when_overlap_text_differs():
@@ -172,8 +172,8 @@ def test_merge_keeps_both_when_overlap_text_differs():
         chunked.ChunkOutcome(first=int(115 * 16000), last=int(130 * 16000), status="ok",
                              segments=((4.0, 5.5, "완전히 다른 내용입니다"),)),
     ]
-    merged, warnings = chunked.merge_chunk_segments(chunks, total_sec=130.0)
-    assert len(merged) == 2  # 임의 교정 금지 — 둘 다 남긴다
+    merged, warnings, errors = chunked.merge_chunk_segments(chunks, total_sec=130.0)
+    assert not errors and len(merged) == 2  # 임의 교정 금지 — 둘 다 남긴다
 
 
 def test_merge_rejects_nonfinite_and_reversed():
@@ -183,9 +183,10 @@ def test_merge_rejects_nonfinite_and_reversed():
                                        (7.0, 6.0, "역행"),
                                        (10.0, 12.0, "정상"))),
     ]
-    merged, warnings = chunked.merge_chunk_segments(chunks, total_sec=130.0)
-    assert merged == ((10.0, 12.0, "정상"),)
-    assert len(warnings) >= 2
+    merged, warnings, errors = chunked.merge_chunk_segments(chunks, total_sec=130.0)
+    assert merged == ()  # 구조 오류는 완성으로 게시 금지 — 클램핑으로 감추지 않는다
+    assert len(errors) >= 2 and any("역행" in e for e in errors)
+    assert any("유한하지 않은" in e for e in errors)
 
 
 def test_merge_last_chunk_shorter_than_spec():
@@ -196,8 +197,8 @@ def test_merge_last_chunk_shorter_than_spec():
         chunked.ChunkOutcome(first=int(115 * 16000), last=int(125 * 16000), status="ok",
                              segments=((1.0, 9.5, "끝부분"),)),  # 원본 116~124.5
     ]
-    merged, _ = chunked.merge_chunk_segments(chunks, total_sec=125.0)
-    assert merged[-1][1] <= 125.001  # 원본 범위 초과 없음
+    merged, _, errors = chunked.merge_chunk_segments(chunks, total_sec=125.0)
+    assert not errors and merged[-1][1] <= 125.001  # 원본 범위 초과 없음
     assert len(merged) == 2
 
 
@@ -213,8 +214,8 @@ def test_merge_six_hour_synthetic_timeline():
         chunks.append(chunked.ChunkOutcome(first=first, last=last, status="ok",
                                            segments=local))
         t += 115.0
-    merged, _ = chunked.merge_chunk_segments(chunks, total_sec=6 * 3600.0)
-    assert len(merged) == len(chunks)
+    merged, _, errors = chunked.merge_chunk_segments(chunks, total_sec=6 * 3600.0)
+    assert not errors and len(merged) == len(chunks)
     assert merged[0][0] == 2.0 and merged[-1][1] <= 6 * 3600 + 0.001
     # 역행 없음
     times = [s for s, _, _ in merged]
@@ -306,3 +307,58 @@ def test_recursive_retry_gives_up_at_min_chunk(tmp_path, monkeypatch):
     result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
                                         chunk_sec=120.0, overlap_sec=5.0, max_depth=3)
     assert result.status == "incomplete" and not result.audio_complete
+
+
+def test_merge_flags_range_overflow_as_structural_error():
+    """P16-02 — 1ms 허용을 초과하는 범위 초과는 구조 오류로 반환한다."""
+    chunks = [
+        chunked.ChunkOutcome(first=0, last=int(120 * 16000), status="ok",
+                             segments=((118.0, 121.5, "범위 초과 발화"),)),  # 1.5초 초과
+    ]
+    merged, warnings, errors = chunked.merge_chunk_segments(chunks, total_sec=120.0)
+    assert merged == () and errors and "원본 범위 초과" in errors[0]
+
+
+def test_transcribe_chunked_preserves_raw_and_blocks_structural(tmp_path, monkeypatch):
+    """P16-02 통합 — 병합이 실경로에서 호출되고, 구조 오류 시 incomplete + raw 보존."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+    fake_engine(monkeypatch)
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        with wave.open(str(video), "rb") as audio:
+            n = audio.getnframes()
+        return SimpleNamespace(text=f"발화 {n}",
+                               segments=((118.0, 121.5, f"초과 {n}"),),  # 구조 오류 유발
+                               duration_sec=n / 16000, audio_complete=True)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0)
+    assert result.status == "incomplete" and not result.audio_complete
+    assert result.structural_errors  # 구조 오류 기록
+    assert result.raw_segments  # 유효 원시 텍스트는 보존
+    assert result.segments == ()  # 게시 세그먼트는 비움
+
+
+def test_transcribe_chunked_dedups_boundary_overlap_in_product_path(tmp_path, monkeypatch):
+    """P16-02 통합 — 5초 겹침 경계의 같은 발화가 제품 경로에서 병합된다."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+    fake_engine(monkeypatch)
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        with wave.open(str(video), "rb") as audio:
+            n = audio.getnframes()
+        if n >= int(120 * 16000):  # 청크 1: 원본 118~119.5초 발화
+            segs = ((118.0, 119.5, "경계 발화"),)
+        else:  # 청크 2(115초 시작): 원본 116.5~118.5초 = 내부 1.5~3.5초
+            segs = ((1.5, 3.5, "경계 발화"),)
+        return SimpleNamespace(text="경계 발화", segments=segs,
+                               duration_sec=n / 16000, audio_complete=True)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0)
+    assert result.status == "ok"
+    assert sum(1 for _, _, t in result.segments if t == "경계 발화") == 1  # 중복 병합
