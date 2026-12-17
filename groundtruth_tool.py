@@ -1,0 +1,207 @@
+"""로컬 정답 검수 도구(P16-09) — GUI 앱을 개편하지 않는 독립 CLI.
+
+명령:
+  samples <chunked-result.json> <out-samples.json> [--per-class N]
+      전사 결과에서 층화 표본(무음·청크 경계·재분할 복구·짧은 발화·고밀도·대표)을
+      뽑아 익명 구간 목록(id·시작·끝·클래스)을 만든다. 원문·모델 텍스트는 목록에
+      넣지 않는다 — 사람이 원음을 듣고 정답을 별도 파일로 채운다.
+  play <wav> <start-sec>
+      기본 플레이어로 원음을 열고 구간 시작 시각을 안내한다.
+  score <answers.json> <chunked-result.json> <out-report.json>
+      정답과 모델 세그먼트의 마이크로·구간별 CER, S/D/I, 발화 누락, 무음 구간
+      텍스트(환각 후보), 반복을 산출한다. 정답이 비어 있으면 quality=NOT_TESTED.
+
+정답 파일 형식(사람이 확인한 텍스트만 허용):
+  [{"id": "seg-000123", "start": 123.4, "end": 125.6, "class": "short",
+    "text": "사람이 확인한 정답"}]
+"""
+from __future__ import annotations
+
+import json
+import random
+import sys
+import unicodedata
+from difflib import SequenceMatcher
+from pathlib import Path
+
+RATE = 16000
+CLASSES = ("silence", "boundary", "recovery", "short", "dense", "representative")
+
+
+def normalize(text: str) -> str:
+    """CER용 정규화 — NFKC 후 한글·영문·숫자만 남기고 공백·문장부호를 제거한다."""
+    out = []
+    for ch in unicodedata.normalize("NFKC", text):
+        cat = unicodedata.category(ch)
+        if cat.startswith("L") or cat.startswith("N"):
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def cer_details(reference: str, hypothesis: str) -> dict:
+    """정규화한 두 텍스트의 CER과 S/D/I를 반환한다. 기준 문자 수가 0이면 CER=None."""
+    ref, hyp = normalize(reference), normalize(hypothesis)
+    if not ref:
+        return {"cer": None, "sub": 0, "del": 0, "ins": len(hyp),
+                "ref_chars": 0, "hyp_chars": len(hyp)}
+    matcher = SequenceMatcher(None, ref, hyp, autojunk=False)
+    sub = ins = dele = 0
+    for _tag, a1, a2, b1, b2 in matcher.get_opcodes():
+        if _tag == "replace":
+            sub += max(a2 - a1, b2 - b1)
+        elif _tag == "delete":
+            dele += a2 - a1
+        elif _tag == "insert":
+            ins += b2 - b1
+    return {"cer": round((sub + dele + ins) / len(ref), 4), "sub": sub, "del": dele,
+            "ins": ins, "ref_chars": len(ref), "hyp_chars": len(hyp)}
+
+
+def _candidates(result: dict) -> dict[str, list[dict]]:
+    """클래스별 후보 구간을 모은다 — 표본 선택 기준을 코드로 고정한다."""
+    segments = [list(s) for s in result.get("segments", [])]
+    chunks = result.get("chunks", [])
+    recovery_ranges = [(c["first"] / RATE, c["last"] / RATE)
+                       for c in chunks if c.get("depth", 0) > 0 and c["status"] == "ok"]
+    boundary_secs = sorted({round(c["first"] / RATE, 2) for c in chunks})
+    picks: dict[str, list[dict]] = {name: [] for name in CLASSES}
+    for index, (start, end, _text) in enumerate(segments):
+        span = end - start
+        near_boundary = any(abs(start - b) <= 2.0 or (start < b < end) for b in boundary_secs)
+        in_recovery = any(a <= start and end <= b for a, b in recovery_ranges)
+        seg = {"id": f"seg-{index:06d}", "start": round(start, 2),
+               "end": round(end, 2), "class": "representative"}
+        if in_recovery:
+            seg["class"] = "recovery"
+            picks["recovery"].append(seg)
+        elif near_boundary:
+            seg["class"] = "boundary"
+            picks["boundary"].append(seg)
+        elif span < 1.2:
+            seg["class"] = "short"
+            picks["short"].append(seg)
+        elif span > 0 and len(_text) / span > 9:
+            seg["class"] = "dense"
+            picks["dense"].append(seg)
+        else:
+            picks["representative"].append(seg)
+    # 무음: 인접 세그먼트 사이 5초 이상 갭
+    cursor = 0.0
+    for index, (start, end, _text) in enumerate(segments):
+        if start - cursor >= 5.0:
+            picks["silence"].append({"id": f"gap-{index:06d}", "start": round(cursor, 2),
+                                     "end": round(start, 2), "class": "silence"})
+        cursor = end
+    return picks
+
+
+def build_samples(result: dict, per_class: int = 4, seed: int = 20261217) -> dict:
+    """층화 표본 목록 — 오류 집중(재분할·경계)과 대표 표본을 분리해 뽑는다."""
+    picks = _candidates(result)
+    rng = random.Random(seed)
+    samples: list[dict] = []
+    for name in CLASSES:
+        pool = picks[name]
+        rng.shuffle(pool)
+        chosen = pool[:per_class]
+        skipped = max(0, len(pool) - per_class)
+        if skipped:
+            print(f"표본 선택: {name} {len(chosen)}/{len(pool)} — 무작위(시드 {seed}), "
+                  f"나머지 {skipped}개 미채택은 목록에 기록되지 않음")
+        samples.extend(chosen)
+    samples.sort(key=lambda s: (s["start"], s["end"]))
+    return {"note": "원음을 들고 text 필드를 채워 answers.json 으로 저장하세요. "
+                    "ASR 텍스트를 그대로 정답으로 쓰지 마세요.",
+            "classes": list(CLASSES), "samples": samples}
+
+
+def score_answers(answers: list[dict], result: dict, bootstraps: int = 1000,
+                  seed: int = 20261217) -> dict:
+    """정답 구간별 CER·S/D/I와 마이크로 CER, 누락·환각 후보·반복을 산출한다."""
+    if not answers:
+        return {"quality": "NOT_TESTED",
+                "note": "사람이 확인한 정답이 없다 — 수치 산출 불가(미검증)."}
+    segments = [list(s) for s in result.get("segments", [])]
+
+    def model_text(start: float, end: float) -> str:
+        rows = [t for s, e, t in segments if s < end + 0.5 and e > start - 0.5]
+        return " ".join(rows)
+
+    details = []
+    for answer in answers:
+        hyp = model_text(answer["start"], answer["end"])
+        detail = cer_details(answer.get("text", ""), hyp)
+        details.append({"id": answer["id"], "class": answer.get("class", "?"),
+                        "start": answer["start"], "end": answer["end"],
+                        "model": hyp, **detail})
+    scored = [d for d in details if d["cer"] is not None]
+    ref_total = sum(d["ref_chars"] for d in scored)
+    ops_total = sum(d["sub"] + d["del"] + d["ins"] for d in scored)
+    micro_cer = round(ops_total / ref_total, 4) if ref_total else None
+    rng = random.Random(seed)
+    cers = [d["cer"] for d in scored]
+    boots = []
+    for _ in range(bootstraps):
+        sample = [cers[rng.randrange(len(cers))] for _ in cers]
+        boots.append(sum(sample) / len(sample))
+    boots.sort()
+    by_class: dict[str, list[float]] = {}
+    for d in scored:
+        by_class.setdefault(d["class"], []).append(d["cer"])
+    missing = [d["id"] for d in details
+               if d["cer"] is not None and d["ref_chars"] > 0 and d["hyp_chars"] == 0]
+    repeats = 0
+    seen_norm: dict[str, int] = {}
+    for _s, _e, t in segments:
+        key = normalize(t)
+        seen_norm[key] = seen_norm.get(key, 0) + 1
+    repeats = sum(1 for _k, count in seen_norm.items() if count > 1)
+    return {
+        "quality": "SCORED",
+        "answers": len(answers),
+        "micro_cer": micro_cer,
+        "sub_del_ins": {"sub": sum(d["sub"] for d in scored),
+                        "del": sum(d["del"] for d in scored),
+                        "ins": sum(d["ins"] for d in scored)},
+        "cer_by_class": {k: round(sum(v) / len(v), 4) for k, v in sorted(by_class.items())},
+        "cer_ci95": [round(boots[len(boots) // 20], 4), round(boots[-len(boots) // 20 - 1], 4)]
+        if len(boots) >= 20 else None,
+        "missing_utterances": missing,
+        "repeated_texts": repeats,
+        "per_segment": details,
+    }
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 3:
+        print(__doc__)
+        return 2
+    command = argv[1]
+    if command == "samples":
+        result = json.loads(Path(argv[2]).read_text(encoding="utf-8-sig"))
+        per_class = int(argv[4]) if len(argv) > 4 and argv[3] == "--per-class" else 4
+        payload = build_samples(result, per_class=per_class)
+        Path(argv[3] if len(argv) > 3 else "groundtruth-samples.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"표본 {len(payload['samples'])}개 저장")
+        return 0
+    if command == "play":
+        import os
+        os.startfile(argv[2])  # noqa: S606 — 기본 플레이어, 로컬 전용
+        print(f"플레이어에서 {float(argv[3]):.2f}초로 이동하세요.")
+        return 0
+    if command == "score":
+        answers = json.loads(Path(argv[2]).read_text(encoding="utf-8-sig"))
+        result = json.loads(Path(argv[3]).read_text(encoding="utf-8-sig"))
+        report = score_answers(answers, result)
+        Path(argv[4]).write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps({k: v for k, v in report.items() if k != "per_segment"},
+                         ensure_ascii=False, indent=2))
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
