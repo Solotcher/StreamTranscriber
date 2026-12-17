@@ -58,6 +58,15 @@ def test_read_chunk_returns_exact_frame_count(tmp_path):
     assert len(pcm) == 16000 * 2  # s16 mono: 1초 = 32000 바이트
 
 
+def test_read_chunk_detects_short_pcm_read(tmp_path):
+    """P16-03 — 잘린 PCM(짧은 읽기)은 조용히 반환하지 않고 손상으로 보고한다."""
+    path = _make(tmp_path, 10.0)
+    raw = path.read_bytes()
+    path.write_bytes(raw[: len(raw) // 2])  # 데이터 청크를 절반으로 잘라 헤더와 불일치
+    with pytest.raises(ValueError, match="짧은 읽기"):
+        ac.read_chunk(path, 0, int(10 * 16000))
+
+
 def test_split_range_preserves_span_and_min_length():
     first, last = 0, int(120 * 16000)
     ranges = ac.split_range(first, last, depth=2)

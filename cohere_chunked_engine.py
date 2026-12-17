@@ -34,6 +34,7 @@ class ChunkOutcome:
     error: str = ""
     elapsed_sec: float = 0.0
     depth: int = 0
+    attempts: int = 1  # 이 청크(자식 포함)의 총 전사 시도 횟수(P16-03)
 
 
 @dataclass
@@ -54,6 +55,18 @@ class ChunkedResult:
     elapsed_sec: float = 0.0
     raw_segments: tuple[tuple[float, float, str], ...] = ()  # 오프셋만 적용, 병합 전
     structural_errors: tuple[str, ...] = field(default_factory=tuple)
+    # --- P16-03: 처리 무결성·완료 상태 분리 ---
+    planned_chunks: int = 0        # 전체 예정 청크 수
+    attempted_chunks: int = 0      # 실제 시도한 청크 수(취소 시 계획보다 작음)
+    cancelled_chunks: int = 0      # 취소된 청크 수
+    total_attempts: int = 0        # 재분할 포함 총 전사 시도 횟수
+    recovered_truncations: int = 0  # 재분할로 회수된 잘림 수
+    unrecovered_truncations: int = 0  # 재시도 후에도 미회수 잘림 수
+    decode_complete: bool | None = None   # 원본 추출 손상 여부(호출자 제공)
+    input_range_verified: bool | None = None  # ok 청크 합집합 == 전체 입력 범위
+    inference_complete: bool | None = None    # 예정 청크·자식 전부 처리
+    output_valid: bool | None = None          # 시간·텍스트 구조 오류 없음
+    quality_status: str = "NOT_TESTED"        # 정답 기반 품질 — 별도 판정
 
     @property
     def audio_complete(self) -> bool:
@@ -77,7 +90,7 @@ def transcribe_chunk_wav(
         result = adapter.transcribe_video_cohere(
             chunk_wav, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
     except adapter.CohereCancelled:
-        return ChunkOutcome(first=0, last=0, status="cancelled",
+        return ChunkOutcome(first=0, last=0, status="cancelled", attempts=1,
                             elapsed_sec=time.monotonic() - started)
     except adapter.CohereEngineError as exc:
         message = str(exc)
@@ -86,9 +99,9 @@ def transcribe_chunk_wav(
         # "output truncated..."(rc=0이어도 채워짐 — 실측). 부분 출력을 완성으로 쓰지 않는다.
         if "비정상 종료" in message or "output truncated" in message:
             status = "truncated"
-        return ChunkOutcome(first=0, last=0, status=status, error=message,
+        return ChunkOutcome(first=0, last=0, status=status, error=message, attempts=1,
                             elapsed_sec=time.monotonic() - started)
-    return ChunkOutcome(first=0, last=0, status="ok", text=result.text,
+    return ChunkOutcome(first=0, last=0, status="ok", text=result.text, attempts=1,
                         segments=tuple(result.segments),
                         elapsed_sec=time.monotonic() - started)
 
@@ -128,11 +141,17 @@ def transcribe_chunked(
                 cancel_event=cancel_event, timeout_per_chunk=timeout_per_chunk,
                 piece_name=f"chunk-{index:04d}.wav")
             if outcome.status == "cancelled":
+                outcomes.append(ChunkOutcome(
+                    first=first, last=last, status=outcome.status, text=outcome.text,
+                    segments=outcome.segments, error=outcome.error,
+                    elapsed_sec=outcome.elapsed_sec, depth=outcome.depth,
+                    attempts=outcome.attempts))
                 return _cancelled(plan, outcomes, overall_started)
             outcomes.append(ChunkOutcome(
                 first=first, last=last, status=outcome.status, text=outcome.text,
                 segments=outcome.segments, error=outcome.error,
-                elapsed_sec=outcome.elapsed_sec, depth=outcome.depth))
+                elapsed_sec=outcome.elapsed_sec, depth=outcome.depth,
+                attempts=outcome.attempts))
             if outcome.status == "truncated":
                 truncated_count += 1
                 warnings.append(
@@ -155,6 +174,24 @@ def transcribe_chunked(
     status = "ok" if not failed else ("cancelled" if any(o.status == "cancelled" for o in failed) else "incomplete")
     if structural_errors:
         status = "incomplete"  # 구조 오류는 완성으로 게시 금지
+
+    # P16-03: 무결성 집계 — 실측값만 보고한다.
+    ok_ranges = sorted((o.first, o.last) for o in outcomes if o.status == "ok")
+    input_range_verified = _covers_full_range(ok_ranges, plan.total_samples)
+    recovered = sum(1 for o in outcomes if o.status == "ok" and o.depth > 0)
+    unrecovered = sum(1 for o in outcomes if o.status == "truncated")
+    total_attempts = sum(o.attempts for o in outcomes)
+    cancelled_count = sum(1 for o in outcomes if o.status == "cancelled")
+    inference_complete = (len(outcomes) == len(plan.chunks)
+                          and all(o.status == "ok" for o in outcomes)
+                          and not structural_errors)
+    output_valid = not structural_errors
+    # 정상 무음(빈 세그먼트)과 빈 결과 의심을 구분 — 정보성 경고만 남긴다.
+    silent_ok = [o for o in outcomes if o.status == "ok" and not o.segments]
+    for o in silent_ok:
+        warnings.append(f"청크 {o.first / chunking.RATE:.1f}~{o.last / chunking.RATE:.1f}초 "
+                        "무음(정상 가능 — 발화 부재)")
+
     return ChunkedResult(
         status=status, duration_sec=plan.total_sec,
         segments=tuple(sorted(merged_segments)),
@@ -162,7 +199,24 @@ def transcribe_chunked(
         chunks=tuple(outcomes), warnings=tuple(warnings),
         truncated_chunks=truncated_count,
         elapsed_sec=time.monotonic() - overall_started,
-        raw_segments=tuple(raw_segments), structural_errors=tuple(structural_errors))
+        raw_segments=tuple(raw_segments), structural_errors=tuple(structural_errors),
+        planned_chunks=len(plan.chunks), attempted_chunks=len(outcomes),
+        cancelled_chunks=cancelled_count, total_attempts=total_attempts,
+        recovered_truncations=recovered, unrecovered_truncations=unrecovered,
+        input_range_verified=input_range_verified,
+        inference_complete=inference_complete, output_valid=output_valid,
+        quality_status="NOT_TESTED")
+
+
+def _covers_full_range(ranges: list[tuple[int, int]], total_samples: int) -> bool:
+    """성공한 청크 범위의 합집합이 [0, total_samples]를 덮는지 검증한다(P16-03)."""
+    if not ranges or ranges[0][0] > 0 or ranges[-1][1] < total_samples:
+        return False
+    reach = ranges[0][1]
+    for _, end in ranges[1:]:
+        if end > reach:
+            reach = end
+    return reach >= total_samples
 
 
 def _transcribe_range_with_retry(
@@ -183,6 +237,7 @@ def _transcribe_range_with_retry(
     outcome.depth = depth
     if outcome.status != "truncated" or depth >= max_depth:
         return outcome
+    attempts = outcome.attempts  # 이 청크의 시도 횟수 기준 — 자식 시도를 누적한다
     # 상한 도달 — 절반으로 재분할해 재귀 시도(원본 샘플 범위 보존)
     sub_ranges = chunking.split_range(first, last, depth=1,
                                       min_chunk_sec=min_chunk_sec)
@@ -236,7 +291,12 @@ def _cancelled(plan: chunking.ChunkPlan, outcomes: list[ChunkOutcome], started: 
         segments=tuple(sorted(segments)),
         full_text=" ".join(t for _, _, t in sorted(segments)),
         chunks=tuple(outcomes), warnings=("사용자 취소 — 부분 결과",),
-        elapsed_sec=time.monotonic() - started)
+        elapsed_sec=time.monotonic() - started,
+        planned_chunks=len(plan.chunks), attempted_chunks=len(outcomes),
+        cancelled_chunks=sum(1 for o in outcomes if o.status == "cancelled"),
+        total_attempts=sum(o.attempts for o in outcomes),
+        input_range_verified=False, inference_complete=False,
+        output_valid=True, quality_status="NOT_TESTED")
 
 
 @contextmanager

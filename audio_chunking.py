@@ -77,10 +77,19 @@ def plan_file(path, *, chunk_sec: float = DEFAULT_CHUNK_SEC,
 
 
 def read_chunk(path, first: int, last: int) -> bytes:
-    """청크 구간의 PCM 프레임을 파일에서 읽는다 — 원본 전체를 RAM에 올리지 않는다."""
+    """청크 구간의 PCM 프레임을 파일에서 읽는다 — 원본 전체를 RAM에 올리지 않는다.
+
+    P16-03: 실제 읽은 프레임 수를 검증한다 — 잘린 PCM·손상 헤더의 짧은 읽기를
+    조용히 반환하지 않고 손상으로 보고한다(무음 성공과 구분).
+    """
+    expected_frames = last - first
     with wave.open(str(path), "rb") as audio:
         audio.setpos(first)
-        return audio.readframes(last - first)
+        frames = audio.readframes(expected_frames)
+    if len(frames) != expected_frames * 2:  # s16 mono: 프레임당 2바이트
+        got = len(frames) // 2
+        raise ValueError(f"짧은 읽기: {got}/{expected_frames} 프레임 — PCM 손상 의심 ({path})")
+    return frames
 
 
 def write_chunk_wav(pcm: bytes, dest) -> None:

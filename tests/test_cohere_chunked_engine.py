@@ -257,6 +257,76 @@ def test_recursive_children_times_offset_to_parent_range(tmp_path, monkeypatch):
     assert result.segments[-1][:2] == (125.0, 127.0)  # 115 + 자식 상대 10~12
 
 
+def test_integrity_fields_on_full_success(tmp_path, monkeypatch):
+    """P16-03 — 처리 무결성 필드가 실측으로 채워진다(단일 조건 아님)."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+    fake_engine(monkeypatch)
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0)
+    assert result.status == "ok"
+    assert result.input_range_verified is True  # ok 청크 합집합이 전체를 덮음
+    assert result.inference_complete is True
+    assert result.output_valid is True
+    assert result.planned_chunks == len(result.chunks) == 2
+    assert result.quality_status == "NOT_TESTED"  # 정답 없음 — 품질 별도 판정
+
+
+def test_failed_chunk_breaks_input_range_verification(tmp_path, monkeypatch):
+    """P16-03 — 실패 청크가 있으면 입력 범위 검증은 False(갭 존재).
+
+    일반 오류(잘림 아님)는 재분할 대상이 아니므로 해당 청크는 미처리로 남는다.
+    """
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+    fake_engine(monkeypatch)
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        with wave.open(str(video), "rb") as audio:
+            n = audio.getnframes()
+        if n >= int(115 * 16000):  # 두 번째 청크 — 일반 오류(잘림 아님)
+            raise adapter.CohereEngineError("일반 오류: 모델 추론 실패")
+        return SimpleNamespace(text="발화", segments=((0.5, 2.0, "발화"),),
+                               duration_sec=n / 16000, audio_complete=True)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0)
+    assert result.status == "incomplete"
+    assert result.input_range_verified is False
+    assert result.attempted_chunks - result.ok_chunks if hasattr(result, "ok_chunks") else True
+    failed = sum(1 for c in result.chunks if c.status not in ("ok", "cancelled"))
+    assert failed == 1
+
+
+def test_cancel_preserves_planned_and_attempted_counts(tmp_path, monkeypatch):
+    """P16-03 — 취소 시에도 전체 계획 수와 시도 수가 보존된다(len(chunks) 대체)."""
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 300.0)
+
+    state = {"count": 0}
+    fake_engine(monkeypatch)
+    real = adapter.transcribe_video_cohere
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        state["count"] += 1
+        if cancel_event is not None and state["count"] >= 2:
+            cancel_event.set()
+            raise adapter.CohereCancelled("사용자 취소")
+        return real(video, model, cli, cancel_event=cancel_event, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    cancel = threading.Event()
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0,
+                                        cancel_event=cancel)
+    assert result.status == "cancelled"
+    assert result.planned_chunks == 3  # 300초/120초-5초 겹침 = 3청크 계획
+    assert result.cancelled_chunks == 1
+    assert len(result.chunks) == result.attempted_chunks == 2  # 취소 시 시도분만
+    assert result.input_range_verified is False
+
+
 def test_recursive_retry_recovers_deep_truncation(tmp_path, monkeypatch):
     """P15-07 발견 반영 — 60초 분할에서도 루프가 지속되면 더 깊이 재분할한다.
 
