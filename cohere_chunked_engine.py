@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import subprocess
 import threading
 import tempfile
 import time
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import audio_chunking as chunking
 from asr_engine_interface import TIMESTAMP_SEGMENT
-from cohere_cpp_engine import _check_cancel, _spawn_popen
+from cohere_cpp_engine import _check_cancel, _kill_process_tree, _spawn_popen
 
 # stderr 경고·종료 코드로 상한 도달을 판정한다(P15-01: rc=1 + truncated 경고).
 TRUNCATED_WARNING = "output truncated at the 512-token sequence cap"
@@ -178,7 +179,6 @@ def transcribe_chunked(
 
     outcomes: list[ChunkOutcome] = []
     warnings: list[str] = []
-    truncated_count = 0
 
     records = (manifest.chunks if manifest is not None else [
         chunk_manifest_lite(i, a, b) for i, (a, b) in enumerate(plan.chunks)])
@@ -208,10 +208,11 @@ def transcribe_chunked(
                 chunking.write_chunk_wav(
                     chunking.read_chunk(wav, record.first_sample, record.last_sample),
                     work / (record.chunk_id + ".wav"))
+                record.attempts += 1  # 배치 시도 1회
             batch_list = work / "batch.list"
             batch_list.write_text(
                 "\n".join(str((work / (r.chunk_id + ".wav")).resolve())
-                           for r in pending) + "\n", encoding="utf-8")
+                          for r in pending) + "\n", encoding="utf-8")
             durations = {r.chunk_id + ".wav": (r.last_sample - r.first_sample) / chunking.RATE
                          for r in pending}
             try:
@@ -220,28 +221,40 @@ def transcribe_chunked(
                                       timeout_sec=timeout_per_chunk or 3600.0)
             except adapter.CohereCancelled:
                 return _cancelled(plan, outcomes, overall_started)
-            batch_outcomes = _parse_batch_strict(
-                (work / "batch-stdout.jsonl").read_text(encoding="utf-8", errors="replace"),
-                (work / "batch-stderr.log").read_text(encoding="utf-8", errors="replace"),
-                code, durations)
+            try:
+                batch_outcomes = _parse_batch_strict(
+                    (work / "batch-stdout.jsonl").read_text(encoding="utf-8", errors="replace"),
+                    (work / "batch-stderr.log").read_text(encoding="utf-8", errors="replace"),
+                    code, durations)
+            except CohereBatchError as exc:
+                # 배치 전체 구조 손상(헤더 누락 등) — 개별 행 신뢰 불가, 전부 실패로 기록.
+                batch_outcomes = {r.chunk_id + ".wav": ChunkOutcome(
+                    first=0, last=0, status="error",
+                    error=f"배치 구조 손상: {exc}") for r in pending}
 
             for record in pending:
                 name = record.chunk_id + ".wav"
                 first, last = record.first_sample, record.last_sample
-                outcome = batch_outcomes.get(name) or ChunkOutcome(
-                    first=0, last=0, status="error",
-                    error="배치 행 누락 — 개별 재시도 필요")
-                if outcome.status == "truncated":
-                    # P16-05: 배치에서 잘림 확인 → 재귀 분할로 바로 위임
+                outcome = batch_outcomes.get(name)
+                if outcome is None:
+                    # 배치 행 누락(P16-06) — 개별 전사로 재시도한다.
+                    warnings.append(f"배치 행 누락 — 개별 재시도: {name}")
                     outcome = _transcribe_range_with_retry(
                         wav, work, first, last, model, cli,
                         min_chunk_sec=min_chunk_sec, max_depth=max_depth,
                         cancel_event=cancel_event,
                         timeout_per_chunk=timeout_per_chunk,
-                        piece_name=record.chunk_id + "-retry.wav",
-                        depth=1, skip_initial=True,
+                        piece_name=name, attempts_before=record.attempts)
+                elif outcome.status == "truncated":
+                    # P16-05/P16-06: 배치에서 잘림 확인 — 동일 크기 1회 재시도 후 재분할.
+                    outcome = _transcribe_range_with_retry(
+                        wav, work, first, last, model, cli,
+                        min_chunk_sec=min_chunk_sec, max_depth=max_depth,
+                        cancel_event=cancel_event,
+                        timeout_per_chunk=timeout_per_chunk,
+                        piece_name=name, skip_initial=True,
                         attempts_before=record.attempts)
-                outcome.attempts = record.attempts + max(1, outcome.attempts)
+                outcome.attempts = max(record.attempts, outcome.attempts)
                 outcomes.append(ChunkOutcome(
                     first=first, last=last, status=outcome.status, text=outcome.text,
                     segments=outcome.segments, error=outcome.error,
@@ -278,8 +291,13 @@ def transcribe_chunked(
     ok_ranges = sorted((o.first, o.last) for o in outcomes if o.status == "ok")
     input_range_verified = _covers_full_range(ok_ranges, plan.total_samples)
     recovered = sum(1 for o in outcomes if o.status == "ok" and o.depth > 0)
-    unrecovered = sum(1 for o in outcomes if o.status == "truncated")
+    truncated_count = unrecovered = sum(1 for o in outcomes if o.status == "truncated")
     total_attempts = sum(o.attempts for o in outcomes)
+    for o in outcomes:
+        if o.status == "truncated":
+            warnings.append(
+                f"청크 {o.first / chunking.RATE:.1f}~{o.last / chunking.RATE:.1f}초 "
+                "출력 상한 도달 — 재분할 후에도 회수 실패, 부분 결과 제외")
     cancelled_count = sum(1 for o in outcomes if o.status == "cancelled")
     inference_complete = (len(outcomes) == len(plan.chunks)
                           and all(o.status == "ok" for o in outcomes)
@@ -475,13 +493,27 @@ def _transcribe_piece_direct(piece: Path, work: Path, model: Path, cli: Path, *,
     except _cancel_error() as exc:
         return ChunkOutcome(first=0, last=0, status="cancelled", attempts=1,
                             elapsed_sec=time.monotonic() - started)
-    outcomes = _parse_batch_strict(
-        (work / "batch-stdout.jsonl").read_text(encoding="utf-8", errors="replace"),
-        (work / "batch-stderr.log").read_text(encoding="utf-8", errors="replace"),
-        code, {piece.name: duration})
-    outcome = outcomes.get(piece.name) or ChunkOutcome(
-        first=0, last=0, status="error", error="배치 행 누락",
-        elapsed_sec=time.monotonic() - started)
+    parse_error = "배치 행 누락"
+    try:
+        outcomes = _parse_batch_strict(
+            (work / "batch-stdout.jsonl").read_text(encoding="utf-8", errors="replace"),
+            (work / "batch-stderr.log").read_text(encoding="utf-8", errors="replace"),
+            code, {piece.name: duration})
+    except CohereBatchError as exc:
+        outcomes = {}
+        parse_error = f"배치 구조 손상: {exc}"
+    outcome = outcomes.get(piece.name)
+    if outcome is None:
+        # CLI가 JSONL 행을 쓰기 전에 종료한 경우 — 단일 파일 배치이므로 stderr의
+        # 잘림 증거 귀속이 확실하다(P16-05 분류 유지).
+        stderr_text = (work / "batch-stderr.log").read_text(
+            encoding="utf-8", errors="replace")
+        if TRUNCATED_WARNING in stderr_text:
+            return ChunkOutcome(first=0, last=0, status="truncated",
+                                error=stderr_text.strip()[-300:],
+                                elapsed_sec=time.monotonic() - started)
+        return ChunkOutcome(first=0, last=0, status="error", error=parse_error,
+                            elapsed_sec=time.monotonic() - started)
     outcome.elapsed_sec = time.monotonic() - started
     return outcome
 
@@ -492,13 +524,14 @@ def _cancel_error():
 
 
 def _covers_full_range(ranges: list[tuple[int, int]], total_samples: int) -> bool:
-    """성공한 청크 범위의 합집합이 [0, total_samples]를 덮는지 검증한다(P16-03)."""
+    """성공한 청크 범위의 합집합이 [0, total_samples]를 갭 없이 덮는지 검증한다(P16-03)."""
     if not ranges or ranges[0][0] > 0 or ranges[-1][1] < total_samples:
         return False
     reach = ranges[0][1]
-    for _, end in ranges[1:]:
-        if end > reach:
-            reach = end
+    for start, end in ranges[1:]:
+        if start > reach:  # 갭 — 덮지 않은 구간 존재
+            return False
+        reach = max(reach, end)
     return reach >= total_samples
 
 
@@ -509,33 +542,33 @@ def _transcribe_range_with_retry(
     piece_name: str, depth: int = 0, skip_initial: bool = False,
     attempts_before: int = 0,
 ) -> ChunkOutcome:
-    """청크 1개 전사 + 상한 도달 시 재귀 재분할. 모든 자식이 성공해야 부모 성공.
+    """청크 1개 전사 + 상한 도달 시 동일 크기 1회 재시도 후 재귀 재분할(P16-05).
 
-    P15-07 실측 반영: 60초 분할에서도 루프가 지속되는 구간이 있어, 최소 청크
-    길이에 도달할 때까지 depth를 늘려 재분할한다(무한 재시도 금지).
-    skip_initial(P16-06): 배치에서 이미 잘림이 확인된 경우 초기 전사를 건너뛰고
-    바로 분할한다 — 동일 범위의 불필요한 재시도를 피한다.
+    모든 자식이 성공해야 부모 성공. P15-07 실측: 60초 분할에서도 루프가 지속되는
+    구간이 있어 최소 청크 길이에 도달할 때까지 depth를 늘려 재분할한다(무한 재시도 금지).
+    skip_initial(P16-06): 배치가 이미 1회 시도한 청크 — 동일 크기 1회 재시도부터 시작.
     """
-    attempts = attempts_before + 1
+    attempts = attempts_before
     piece = work / piece_name
-    outcome = ChunkOutcome(first=first, last=last, status="truncated",
-                           error="배치에서 잘림 확인", elapsed_sec=0.0,
-                           depth=depth, attempts=attempts)
+    outcome = None
     if not skip_initial:
+        attempts += 1  # 최초 전사 1회
         chunking.write_chunk_wav(chunking.read_chunk(wav, first, last), piece)
         outcome = _transcribe_piece_direct(piece, work, model, cli,
                                            cancel_event=cancel_event,
                                            timeout_sec=timeout_per_chunk)
         outcome.depth = depth
+        outcome.attempts = attempts
         if outcome.status != "truncated" or depth >= max_depth:
             return outcome
-        attempts += 1  # 동일 크기 1회 재시도(P16-05: 비결정적 루프 회수 실측)
-        outcome = _transcribe_piece_direct(piece, work, model, cli,
-                                           cancel_event=cancel_event,
-                                           timeout_sec=timeout_per_chunk)
-        outcome.depth = depth
-        if outcome.status != "truncated" or depth >= max_depth:
-            return outcome
+    attempts += 1  # 동일 크기 1회 재시도(P16-05: 비결정적 루프 회수 실측)
+    outcome = _transcribe_piece_direct(piece, work, model, cli,
+                                       cancel_event=cancel_event,
+                                       timeout_sec=timeout_per_chunk)
+    outcome.depth = depth
+    outcome.attempts = attempts
+    if outcome.status != "truncated" or depth >= max_depth:
+        return outcome
     # 상한 도달 — 절반으로 재분할해 재귀 시도(원본 샘플 범위 보존)
     sub_ranges = chunking.split_range(first, last, depth=1,
                                       min_chunk_sec=min_chunk_sec)
@@ -550,12 +583,12 @@ def _transcribe_range_with_retry(
                                 elapsed_sec=outcome.elapsed_sec, depth=depth)
         sub_piece = work / f"{piece.stem}-d{depth + 1}p{sub_index}.wav"
         chunking.write_chunk_wav(chunking.read_chunk(wav, a, b), sub_piece)
-        sub_piece = work / f"{piece.stem}-d{depth + 1}p{sub_index}.wav"
-        sub = _transcribe_piece_direct(
-            sub_piece, work, model, cli, cancel_event=cancel_event,
-            timeout_sec=timeout_per_chunk)
-        sub.depth = depth + 1
-        sub.attempts = attempts + 1
+        sub = _transcribe_range_with_retry(
+            wav, work, a, b, model, cli, min_chunk_sec=min_chunk_sec,
+            max_depth=max_depth, cancel_event=cancel_event,
+            timeout_per_chunk=timeout_per_chunk,
+            piece_name=f"{piece.stem}-d{depth + 1}p{sub_index}.wav",
+            depth=depth + 1, attempts_before=attempts)
         if sub.status == "cancelled":
             return ChunkOutcome(first=first, last=last, status="cancelled",
                                 elapsed_sec=outcome.elapsed_sec, depth=depth)
