@@ -453,3 +453,87 @@ def test_cli_lifecycle_preserves_existing_result(fake_model_ok, monkeypatch, med
     assert lifecycle == (["killed", "reaped"] if scenario in {"cancel", "timeout"} else ["reaped"])
     assert len(staged) == 1 and not staged[0].parent.exists()
     assert all(path.read_bytes() == b"original" for path in existing)
+
+
+def test_unreadable_input_reports_engine_error_not_crash(fake_model_ok, media, monkeypatch):
+    """P15-10 — 파일 읽기 권한 부족: OSError가 어댑터 계약 오류로 변환된다."""
+    video, model, cli = media
+
+    def extract(_video, wav):
+        raise PermissionError("읽기 권한 없음")
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
+    with pytest.raises(CohereEngineError, match="WAV 추출 실패"):
+        engine.transcribe_video_cohere(video, model, cli)
+
+
+def test_vulkan_init_failure_is_engine_error(fake_model_ok, media, monkeypatch):
+    """P15-10 — 장치/Vulkan 초기화 실패: CLI 비정상 종료로 분류, 조용한 폴백 없음."""
+    video, model, cli = media
+    staged = []
+
+    def extract(_video, wav):
+        wav.touch()
+        staged.append(wav)
+        return 2.0, True
+
+    class Process:
+        returncode = 1
+
+        def wait(self, timeout=None):
+            return 1
+
+        def poll(self):
+            return 1
+
+    def popen(argv, *, stdout, stderr, cwd, **_kw):
+        stderr.write(b"[error] ggml_vulkan: could not initialize Vulkan\n")
+        return Process()
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
+    monkeypatch.setattr(engine, "_spawn_popen", popen)
+    with pytest.raises(CohereEngineError, match="비정상 종료"):
+        engine.transcribe_video_cohere(video, model, cli)
+    assert not staged[0].parent.exists()  # 임시 정리는 유지
+
+
+def test_temp_cleanup_failure_does_not_mask_original_error(fake_model_ok, tmp_path, monkeypatch, media):
+    """P15-10 — 임시 폴더 정리 실패가 원래 오류를 가리지 않는다."""
+    video, model, cli = media
+
+    def extract(_video, wav):
+        wav.touch()
+        return 2.0, True
+
+    class Process:
+        returncode = 1
+
+        def wait(self, timeout=None):
+            return 1
+
+        def poll(self):
+            return 1
+
+    def popen(argv, *, stdout, stderr, cwd, **_kw):
+        return Process()
+
+    monkeypatch.setattr(engine, "extract_audio_to_wav", extract)
+    monkeypatch.setattr(engine, "_spawn_popen", popen)
+
+    class BrokenTemp:
+        # 실제 TemporaryDirectory는 생성 시점에 디렉터리를 만든다 — 동일 계약.
+        name = str(Path(tmp_path) / "work")
+
+        def __init__(self, **kwargs):
+            Path(self.name).mkdir(parents=True, exist_ok=True)
+
+        def __enter__(self):
+            return Path(self.name)
+
+        def cleanup(self):
+            raise OSError("정리 실패")  # 정리 실패
+
+    monkeypatch.setattr(engine.tempfile, "TemporaryDirectory", lambda **kw: BrokenTemp())
+    with pytest.raises(CohereEngineError) as exc:
+        engine.transcribe_video_cohere(video, model, cli)
+    assert "비정상 종료" in str(exc.value)  # 원래 원인이 보인다

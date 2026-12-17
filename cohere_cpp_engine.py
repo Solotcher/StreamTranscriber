@@ -247,42 +247,47 @@ def transcribe_video_cohere(
     verify_model(model, cancel_event)  # §5.3 — 손상 모델은 CLI 기동 전 거부
     if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0):
         raise CohereEngineError("Cohere 실행 시간 제한은 양수여야 합니다")
+    temp_dir = tempfile.TemporaryDirectory(prefix="st-cohere-")
     try:
-        with tempfile.TemporaryDirectory(prefix="st-cohere-") as temp:
-            work = Path(temp)
-            wav, batch = work / "input.wav", work / "input.list"
-            try:
-                duration, complete = extract_audio_to_wav(video, wav)
-            except Exception as exc:
-                _check_cancel(cancel_event)
-                raise CohereEngineError(f"Cohere WAV 추출 실패: {type(exc).__name__}") from exc
+        work = Path(temp_dir.name)
+        wav, batch = work / "input.wav", work / "input.list"
+        try:
+            duration, complete = extract_audio_to_wav(video, wav)
+        except Exception as exc:
             _check_cancel(cancel_event)
-            # Windows CLI가 한글 임시 경로를 파일 목록에서 직접 해석하지 않게 한다.
-            batch.write_text(f"{wav.name}\n", encoding="utf-8")
-            args = [
-                str(cli.resolve()), "--backend", "vulkan", "-m", str(model.resolve()),
-                "-l", "ko", "--style", "verbatim", "--timestamps", "segment",
-                "--batch", batch.name, "--batch-jsonl",
-            ]
-            if on_progress is not None:
-                on_progress("transcribing")
-            stdout_path, stderr_path = work / "stdout.jsonl", work / "stderr.log"
-            with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
-                _check_cancel(cancel_event)
-                proc = _spawn_popen(args, cwd=work, stdout=stdout, stderr=stderr)
-                limit = default_timeout_sec(duration) if timeout_sec is None else timeout_sec
-                code = _wait_for_cli(proc, cancel_event, limit)
-            if code != 0:
-                raise CohereEngineError(f"Cohere CLI 비정상 종료: {code}")
-            if on_progress is not None:
-                on_progress("verifying")
-            text, segments = parse_cohere_output(
-                stdout_path.read_text(encoding="utf-8"),
-                stderr_path.read_text(encoding="utf-8", errors="replace"),
-                wav, duration,
-            )
+            raise CohereEngineError(f"Cohere WAV 추출 실패: {type(exc).__name__}") from exc
+        _check_cancel(cancel_event)
+        # Windows CLI가 한글 임시 경로를 파일 목록에서 직접 해석하지 않게 한다.
+        batch.write_text(f"{wav.name}\n", encoding="utf-8")
+        args = [
+            str(cli.resolve()), "--backend", "vulkan", "-m", str(model.resolve()),
+            "-l", "ko", "--style", "verbatim", "--timestamps", "segment",
+            "--batch", batch.name, "--batch-jsonl",
+        ]
+        if on_progress is not None:
+            on_progress("transcribing")
+        stdout_path, stderr_path = work / "stdout.jsonl", work / "stderr.log"
+        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+            _check_cancel(cancel_event)
+            proc = _spawn_popen(args, cwd=work, stdout=stdout, stderr=stderr)
+            limit = default_timeout_sec(duration) if timeout_sec is None else timeout_sec
+            code = _wait_for_cli(proc, cancel_event, limit)
+        if code != 0:
+            raise CohereEngineError(f"Cohere CLI 비정상 종료: {code}")
+        if on_progress is not None:
+            on_progress("verifying")
+        text, segments = parse_cohere_output(
+            stdout_path.read_text(encoding="utf-8"),
+            stderr_path.read_text(encoding="utf-8", errors="replace"),
+            wav, duration,
+        )
     except (OSError, UnicodeError) as exc:
         _check_cancel(cancel_event)
         raise CohereEngineError(f"Cohere 임시 작업 I/O 실패: {type(exc).__name__}") from exc
+    finally:
+        try:
+            temp_dir.cleanup()
+        except OSError:
+            pass  # 정리 실패가 원래 취소·실패 원인을 가리지 않는다(P15-10)
     _check_cancel(cancel_event)
     return CohereResult(text, segments, duration, complete)
