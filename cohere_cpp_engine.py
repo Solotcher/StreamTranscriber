@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import math
 import re
 import subprocess
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from whisper_cpp_engine import extract_audio_to_wav
+
+_log = logging.getLogger(__name__)
 
 
 class CohereEngineError(RuntimeError):
@@ -124,13 +127,26 @@ def _check_cancel(event: threading.Event | None) -> None:
 
 
 def _run_taskkill(pid: int) -> None:
-    """taskkill /F /T 실행 — 감시 루프를 막지 않게 파이프를 붙이지 않는다."""
+    """taskkill /F /T 실행 — 감시 루프를 막지 않게 파이프를 붙이지 않는다.
+
+    실패(부재·권한·시간 초과)는 삼켜 원래 예외(취소·시간 초과)를 가리지 않되
+    경고를 남긴다 — 잔류 프로세스가 남을 수 있어 성공으로 보고하지 않는다(P16-07).
+    rc=128(대상 없음)은 poll-kill 경합상 정상이므로 경고 대상이 아니다.
+    """
     DETACHED = 0x00000008  # DETACHED_PROCESS — 부모 콘솔·파이프에 붙지 않는다
-    subprocess.run(
-        ["taskkill", "/F", "/T", "/PID", str(pid)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
-        creationflags=DETACHED,
-    )
+    try:
+        result = subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            creationflags=DETACHED,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _log.warning("taskkill 실패(pid=%s): %s — 프로세스 트리 잔류 가능, 수동 확인 필요",
+                     pid, type(exc).__name__)
+        return
+    if result.returncode not in (0, 128):
+        _log.warning("taskkill 비정상 종료(pid=%s, rc=%s) — 잔류 프로세스 확인 필요",
+                     pid, result.returncode)
 
 
 def _kill_process_tree(pid: int) -> None:
@@ -257,7 +273,8 @@ def transcribe_video_cohere(
         work = Path(temp_dir.name)
         wav, batch = work / "input.wav", work / "input.list"
         try:
-            duration, complete = extract_audio_to_wav(video, wav)
+            # P16-07: 공유 추출기에 취소 전달 — 추출 중에도 즉시 중단된다(P15-05 계약).
+            duration, complete = extract_audio_to_wav(video, wav, cancel_event=cancel_event)
         except Exception as exc:
             _check_cancel(cancel_event)
             raise CohereEngineError(f"Cohere WAV 추출 실패: {type(exc).__name__}", kind="io") from exc
