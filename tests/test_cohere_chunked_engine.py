@@ -221,6 +221,41 @@ def test_merge_six_hour_synthetic_timeline():
     assert times == sorted(times)
 
 
+def test_recursive_children_times_offset_to_parent_range(tmp_path, monkeypatch):
+    """P16-01 — 재분할 자식의 상대 시각은 부모 범위 시작 기준으로 환산된다.
+
+    120초 청크가 60초×2로 분할되고 각 조각이 조각 기준 10~12초 발화를 반환하면,
+    부모 기준으로는 10~12초와 70~72초여야 한다(지시서 §P16-01 예시).
+    """
+    wav = tmp_path / "long.wav"
+    make_wav(wav, 130.0)
+    fake_engine(monkeypatch)
+
+    def fake(video, model, cli, *, cancel_event=None, timeout_sec=None):
+        with wave.open(str(video), "rb") as audio:
+            n = audio.getnframes()
+        if n > int(60 * 16000):  # 120초 청크만 실패 — 60초 조각은 성공
+            raise adapter.CohereEngineError(
+                "Cohere 전사 오류 또는 입력 파일 불일치 — 엔진 보고: output truncated")
+        return SimpleNamespace(text=f"발화 {n}",
+                               segments=((10.0, 12.0, f"발화 {n}"),),
+                               duration_sec=n / 16000, audio_complete=True)
+
+    monkeypatch.setattr(adapter, "transcribe_video_cohere", fake)
+    cancel = threading.Event()
+    result = chunked.transcribe_chunked(wav, tmp_path / "m", tmp_path / "c",
+                                        chunk_sec=120.0, overlap_sec=5.0)
+    assert result.status == "ok"
+    first_chunk = result.chunks[0]
+    assert first_chunk.depth == 1
+    # 자식 1(0~60초)의 10~12초 → 부모 기준 10~12초. 자식 2(60~120초)의 10~12초 → 70~72초.
+    assert first_chunk.segments == ((10.0, 12.0, "발화 960000"),
+                                    (70.0, 72.0, "발화 960000"))
+    # 최상위: 청크 오프셋 0 → 원본 시간축 동일. 청크 2(115초 시작)는 오프셋 적용.
+    assert result.segments[0][:2] == (10.0, 12.0)
+    assert result.segments[-1][:2] == (125.0, 127.0)  # 115 + 자식 상대 10~12
+
+
 def test_recursive_retry_recovers_deep_truncation(tmp_path, monkeypatch):
     """P15-07 발견 반영 — 60초 분할에서도 루프가 지속되면 더 깊이 재분할한다.
 

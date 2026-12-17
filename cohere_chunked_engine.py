@@ -195,7 +195,12 @@ def _transcribe_range_with_retry(
             return ChunkOutcome(first=first, last=last, status=sub.status,
                                 error=f"재분할 실패(부분 {sub_index}): {sub.error}",
                                 elapsed_sec=outcome.elapsed_sec, depth=sub.depth)
-        child_segments.extend(sub.segments)
+        # P16-01: 자식의 상대 시각을 부모 범위 시작 기준으로 환산한다 — 최상위에서만
+        # 원본 오프셋을 한 번 더 적용하므로, 여기서 (a-first)/RATE를 정확히 한 번 적용.
+        child_offset = (a - first) / chunking.RATE
+        child_segments.extend(
+            (round(s + child_offset, 3), round(e + child_offset, 3), t)
+            for s, e, t in sub.segments)
         child_text.append(sub.text)
         child_depths.append(sub.depth)
     return ChunkOutcome(first=first, last=last, status="ok",
