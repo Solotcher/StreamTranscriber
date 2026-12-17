@@ -450,11 +450,14 @@ def _parse_batch_strict(stdout_text: str, stderr_text: str, rc: int,
 
 
 def _validate_batch_row(row: dict, duration_sec: float) -> tuple[str, tuple[tuple[float, float, str], ...]]:
-    """배치 행 단위 검증 — parse_cohere_output과 동일한 세그먼트 계약."""
+    """배치 행 단위 검증 — parse_cohere_output과 동일한 세그먼트 계약.
+
+    무음 행(text="")은 segments 부재·빈 배열 모두 정상으로 본다(단일 경로 계약 통일).
+    """
     text = row.get("text")
     segments = row.get("segments")
     if not isinstance(text, str) or not text.strip() or not isinstance(segments, list) or not segments:
-        if isinstance(text, str) and not text.strip() and segments is None:
+        if isinstance(text, str) and not text.strip() and not segments:
             return "", ()  # 정상 무음
         raise CohereBatchError("배치 행 텍스트 또는 세그먼트 누락")
     rows: list[tuple[float, float, str]] = []
