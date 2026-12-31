@@ -1,7 +1,9 @@
-"""whisper_cpp_engine WAV 추출 테스트 — 1초 스테레오 WAV → 16kHz 모노 변환 + 이모지 파일명."""
+"""영상·오디오의 16kHz 모노 추출, 손상 패킷과 취소 처리 검사."""
 
 import math
 import wave
+
+import pytest
 
 from whisper_cpp_engine import extract_audio_to_wav
 
@@ -18,6 +20,53 @@ def write_stereo_wav(path, seconds: float = 1.0, rate: int = 44100):
             v = int(12000 * math.sin(2 * math.pi * 440 * i / rate))
             frames += v.to_bytes(2, "little", signed=True) * 2
         wf.writeframes(bytes(frames))
+
+
+@pytest.mark.parametrize("suffix,container_format,codec", [
+    ("ts", "mpegts", "libmp3lame"), ("ts", "mpegts", "aac"),
+    ("mkv", "matroska", "aac"), ("webm", "webm", "libopus"),
+    ("mp3", "mp3", "libmp3lame"), ("m4a", "ipod", "aac"), ("aac", "adts", "aac"),
+    ("flac", "flac", "flac"), ("ogg", "ogg", "libvorbis"), ("opus", "opus", "libopus"),
+    ("wma", "asf", "wmav2"),
+])
+def test_media_audio_to_wav(tmp_path, suffix, container_format, codec):
+    """실제 컨테이너의 오디오를 읽되 TS 시작 오프셋을 무음으로 추가하지 않는다."""
+    import av
+
+    src = tmp_path / "input.wav"
+    write_stereo_wav(src, seconds=2, rate=48000)
+    media = tmp_path / f"한글 녹음.{suffix.upper()}"
+    with av.open(str(src)) as pcm, av.open(str(media), "w", format=container_format) as container:
+        audio = container.add_stream(codec, rate=48000)
+        audio.layout = "stereo"
+        if codec == "wmav2":
+            audio.bit_rate = 128000  # WMA 인코더는 기본값 0을 거부한다.
+        for frame in pcm.decode(audio=0):
+            if suffix == "ts":
+                frame.pts += 72000
+            container.mux(audio.encode(frame))
+        container.mux(audio.encode())
+    if suffix == "ts":
+        with av.open(str(media)) as check:
+            assert check.format.name == "mpegts" and check.start_time > av.time_base
+    out = tmp_path / "out.wav"
+    duration, complete = extract_audio_to_wav(media, out)
+    assert complete and abs(duration - 2) < 0.2
+    with wave.open(str(out), "rb") as audio:
+        assert audio.getparams()[:3] == (1, 2, 16000)
+        assert any(audio.readframes(3200))
+
+
+def test_missing_audio_track_is_a_media_error(tiny_mp4, tmp_path):
+    with pytest.raises(ValueError, match="오디오 트랙"):
+        extract_audio_to_wav(tiny_mp4, tmp_path / "empty.wav")
+
+
+def test_empty_audio_fails_before_inference(tmp_path):
+    src = tmp_path / "empty.wav"
+    write_stereo_wav(src, seconds=0)
+    with pytest.raises(ValueError, match="오디오 데이터"):
+        extract_audio_to_wav(src, tmp_path / "out.wav")
 
 
 def test_extracts_16k_mono_with_duration(tmp_path):
@@ -158,3 +207,29 @@ def test_reports_audio_integrity(monkeypatch, tmp_path):
 
     _duration, complete = extract_audio_to_wav(tmp_path / "in.wav", tmp_path / "out.wav")
     assert complete is False  # 손상 스킵 1건 → 유실 있음
+
+
+def test_extract_audio_respects_cancel(tmp_path):
+    """P15-05 — 추출 중 협력 취소: 패킷 경계에서 KeyboardInterrupt."""
+    import threading
+
+    wav_in = tmp_path / "in.wav"
+    with wave.open(str(wav_in), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(16000 * 2))
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(KeyboardInterrupt):
+        extract_audio_to_wav(wav_in, tmp_path / "out.wav", cancel_event=cancel)
+
+
+def test_extract_audio_without_cancel_unchanged(tmp_path):
+    """cancel_event=None이면 기존 동작 유지(호환성)."""
+    import wave as wave_mod
+    from whisper_cpp_engine import extract_audio_to_wav
+    wav_in = tmp_path / "in.wav"
+    with wave_mod.open(str(wav_in), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(32000 * 2))  # 2초분
+    duration, complete = extract_audio_to_wav(wav_in, tmp_path / "out.wav")
+    assert abs(duration - 2.0) < 0.1 and complete

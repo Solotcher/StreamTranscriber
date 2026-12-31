@@ -2,6 +2,9 @@
 
 import types
 import tkinter as tk
+from unittest.mock import MagicMock
+
+import pytest
 
 import gui_app
 import ui_theme
@@ -35,15 +38,114 @@ def test_clear_all_never_touches_output_files(tmp_path, monkeypatch):
     class FakeApp:
         worker = None
         rows = [types.SimpleNamespace(video=mp4)]
-        failed_stems = {"v"}
+        failed_videos = {mp4}
         _log = staticmethod(lambda m: None)
         _refresh_tree = staticmethod(lambda: None)
 
     app = FakeApp()
     gui_app.TranscriberApp._on_clear_all(app)
-    assert app.rows == [] and app.failed_stems == set()
+    assert app.rows == [] and app.failed_videos == set()
     assert asked and "삭제되지 않습니다" in asked[0][1]
     assert txt.read_text(encoding="utf-8") == "결과"  # 산출 파일 무손대
+
+
+@pytest.fixture
+def queue_app():
+    """Tk 창 대신 표시부만 대체하고 실제 큐·이벤트 처리 경로를 실행한다."""
+    class QueueApp(gui_app.TranscriberApp):
+        def _build_widgets(self):
+            self.tree = MagicMock()
+            self.start_btn = MagicMock()
+            self.dock_label = MagicMock()
+            self.overall_bar = {"value": 0}
+            self._update_status_cards = MagicMock()
+            self._set_editing_enabled = MagicMock()
+
+        def _log(self, message):
+            self._last_log_line = message
+
+    return QueueApp(MagicMock(_dnd_enabled=False))
+
+
+@pytest.mark.parametrize("ext,other_ext", [("ts", "mp4"), ("mkv", "mp3"), ("flac", "wav")])
+def test_conflicting_sources_preserve_outputs(tmp_path, queue_app, ext, other_ext):
+    source = tmp_path / f"방송.{ext}"
+    other = tmp_path / f"방송.{other_ext}"
+    source.touch()
+    other.touch()
+    queue_app._add_files([source, other])
+    assert queue_app.rows == []
+    assert "충돌" in queue_app._last_log_line
+
+    sub = tmp_path / "별도"
+    sub.mkdir()
+    moved = other.rename(sub / other.name)
+    queue_app._add_files([source, moved])
+    assert [row.video for row in queue_app.rows] == [source, moved]
+    outputs = [source.with_suffix(suffix) for suffix in (".txt", ".txt.part", ".srt", ".smi")]
+    for path in outputs:
+        path.write_text(f"# 대화 스크립트\n# 원본: {other.name}\n", encoding="utf-8")
+    before = [p.read_bytes() for p in outputs]
+    queue_app._process_row(0, queue_app.rows[0], gui_app.TranscribeConfig(), "cpu", "cpu", ("srt", "smi"))
+    queue_app._poll_ui_queue()
+    assert "충돌" in queue_app.rows[0].status
+    assert [p.read_bytes() for p in outputs] == before
+
+
+def test_ts_batch_continues(tmp_path, queue_app, monkeypatch):
+    videos = [tmp_path / name for name in ("정상.ts", "오디오 없음.ts", "이후.mp4")]
+    for video in videos:
+        video.touch()
+    calls = []
+
+    def transcribe(path, **options):
+        calls.append(path)
+        if path == str(videos[1]):
+            raise ValueError("오디오 트랙이 없습니다.")
+        return [types.SimpleNamespace(start=0, end=1, text="테스트")], types.SimpleNamespace(duration=2)
+
+    monkeypatch.setattr(gui_app, "load_model", lambda cfg: types.SimpleNamespace(transcribe=transcribe))
+    monkeypatch.setattr(gui_app, "probe_duration", lambda video: None)
+    manual = videos[0].with_suffix(".srt")
+    manual.write_bytes(b"edited")
+    queue_app._add_files(videos)
+    queue_app._run_batch("large-v3-q5_0", "cpu", ("srt", "smi"))
+    queue_app._poll_ui_queue()
+    assert calls == list(map(str, videos))
+    assert [row.status[:2] for row in queue_app.rows] == ["완료", "실패", "완료"]
+    assert not videos[1].with_suffix(".txt").exists()
+    assert "실패 1" in queue_app._last_log_line
+    assert manual.read_bytes() == b"edited"
+    assert videos[0].with_suffix(".smi").is_file()
+    calls.clear()
+    queue_app._run_batch("large-v3-q5_0", "cpu", ())
+    assert calls == [str(videos[1])]
+
+
+def test_failed_verification_does_not_freeze_bad_subtitles(tmp_path, queue_app, monkeypatch):
+    """시각 역순으로 검증에 실패한 자막이 다음 정상 전사의 자리를 차지해선 안 된다."""
+    video = tmp_path / "재시도.ts"
+    video.touch()
+    first = types.SimpleNamespace(start=1, end=2, text="오류")
+    second = types.SimpleNamespace(start=0, end=1, text="정상")
+    attempts = iter([[first, second], [second]])
+
+    def transcribe(path, **options):
+        return next(attempts), types.SimpleNamespace(duration=2)
+
+    monkeypatch.setattr(gui_app, "load_model", lambda cfg: types.SimpleNamespace(transcribe=transcribe))
+    queue_app._add_files([video])
+    subtitles = [video.with_suffix(ext) for ext in (".srt", ".smi")]
+    queue_app._run_batch("large-v3-q5_0", "cpu", ("srt", "smi"))
+    queue_app._poll_ui_queue()
+    assert queue_app.rows[0].status.startswith("검증 FAIL")
+    assert not any(path.exists() for path in subtitles)
+    queue_app._run_batch("large-v3-q5_0", "cpu", ("srt", "smi"))
+    queue_app._poll_ui_queue()
+    assert queue_app.rows[0].status == gui_app.STATUS_DONE_OK
+    for path in subtitles:
+        text = path.read_text(encoding="utf-8-sig")
+        assert "정상" in text and "오류" not in text
 
 
 def test_app_layout_matches_studio_spec():

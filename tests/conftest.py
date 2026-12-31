@@ -35,6 +35,16 @@ def make_tk_root(root_factory=tk.Tk):
         return root_factory()
 
 
+@pytest.fixture
+def media_files(tmp_path):
+    """등록 계약의 21종. 실제 디코딩은 오디오 추출 테스트에서 검증한다."""
+    extensions = "mp4 TS MKV mov avi WebM flv m4v mts m2ts mpg mpeg WMV mp3 WAV m4a aac flac ogg Opus wma"
+    paths = [tmp_path / f"방송 {i:02d}.{ext}" for i, ext in enumerate(extensions.split())]
+    for path in paths:
+        path.touch()
+    return paths
+
+
 @pytest.fixture(scope="session")
 def tiny_mp4(tmp_path_factory):
     """64x64 검정 프레임 10개(1초, 비디오 전용) mp4 — 프로브 메타데이터 검증용."""

@@ -1,4 +1,4 @@
-"""MP4 → 한글 대화 스크립트 TXT 변환의 순수 로직 (GUI와 테스트가 공유하는 계약 모듈).
+"""영상·오디오 → 한글 대화 스크립트 TXT 변환의 순수 로직 (GUI와 테스트가 공유하는 계약 모듈).
 
 검증된 원본: Stream Recorder2/execution/transcribe_videos.py — 포맷·경로·판정 규칙을
 품질 동일성 계약대로 그대로 이식한다. 엔진 의존(faster-whisper)은 이 모듈의 래퍼 함수로만 접촉한다.
@@ -27,6 +27,11 @@ PLAN_TRANSCRIBE = "transcribe"
 PLAN_SKIP = "skip"
 PLAN_RETRANSCRIBE = "retranscribe"
 
+MEDIA_SUFFIXES: tuple[str, ...] = (
+    ".mp4", ".ts", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".mts", ".m2ts", ".mpg", ".mpeg", ".wmv",
+    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma",
+)
+
 
 @dataclass
 class DropPlan:
@@ -37,21 +42,21 @@ class DropPlan:
 
 
 def plan_drop(paths: list[Path]) -> DropPlan:
-    """드롭된 경로를 분류한다 — mp4(대소문자 무관)는 추가, 폴더는 내부 mp4 전체로 확장.
+    """드롭된 영상·오디오를 대소문자 무관하게 추가하고 폴더는 지원 파일로 확장한다.
 
-    폴더 확장은 collect_mp4s 계약(하위 폴더 비재귀, 이름순)을 그대로 따른다.
+    폴더 확장은 collect_videos 계약(하위 폴더 비재귀, 이름순)을 그대로 따른다.
     빈 폴더는 추가 대상이 없으므로 excluded로 보고한다. 입력 순서는 유지된다.
     """
     videos: list[Path] = []
     excluded: list[str] = []
     for path in paths:
         if path.is_dir():
-            inner = collect_mp4s(path)
+            inner = collect_videos(path)
             if inner:
                 videos.extend(inner)
             else:
                 excluded.append(path.name)
-        elif path.suffix.lower() == ".mp4":
+        elif path.suffix.lower() in MEDIA_SUFFIXES:
             videos.append(path)
         else:
             excluded.append(path.name)
@@ -193,7 +198,7 @@ def infer_ends(rows, video_duration: float | None = None):
 
 
 def write_subtitles(video: Path, rows, formats) -> list[Path]:
-    """자막 파일 기록 — SRT=utf-8, SMI=utf-8-sig(BOM). 실패 시 OSError를 전파한다."""
+    """없는 자막만 기록한다 — SRT=utf-8, SMI=utf-8-sig(BOM)."""
     writers = {
         "srt": (SRT_EXTENSION, "utf-8"),
         "smi": (SMI_EXTENSION, "utf-8-sig"),
@@ -203,7 +208,13 @@ def write_subtitles(video: Path, rows, formats) -> list[Path]:
     for fmt in formats:
         extension, encoding = writers[fmt]
         target = video.with_suffix(extension)
-        target.write_text(builders[fmt](), encoding=encoding)
+        try:
+            with target.open("x", encoding=encoding) as fh:
+                fh.write(builders[fmt]())
+        except FileExistsError:
+            if target.is_file():
+                continue
+            raise
         written.append(target)
     return written
 
@@ -227,11 +238,13 @@ def collect_txts(folder: Path) -> list[Path]:
     return sorted(p for p in folder.glob("*.txt") if p.is_file())
 
 
-def collect_mp4s(folder: Path) -> list[Path]:
-    """폴더 안의 mp4 파일을 이름순으로 반환한다 (하위 폴더 비재귀)."""
+def collect_videos(folder: Path) -> list[Path]:
+    """폴더 바로 아래의 영상·오디오 파일을 이름순으로 반환한다."""
     if not folder.is_dir():
         raise FileNotFoundError(f"대상 폴더가 없습니다: {folder}")
-    return sorted(p for p in folder.glob("*.mp4") if p.is_file())
+    return sorted(
+        p for p in folder.iterdir() if p.suffix.lower() in MEDIA_SUFFIXES and p.is_file()
+    )
 
 
 def transcript_path_for(video: Path) -> Path:
@@ -249,14 +262,34 @@ def is_complete(video: Path) -> bool:
     return transcript_path_for(video).is_file()
 
 
-def plan_for(video: Path, failed_stems: frozenset[str] = frozenset()) -> str:
+def output_conflict(video: Path) -> bool:
+    """동명 원본이 여럿이거나 기존 TXT·PART가 이 영상의 결과인지 확인할 수 없으면 보류한다."""
+    if any(video.with_suffix(ext).is_file() for ext in MEDIA_SUFFIXES if ext != video.suffix.lower()):
+        return True
+    for target in (transcript_path_for(video), partial_path_for(video)):
+        if target.is_symlink():
+            return True
+        try:
+            with target.open(encoding="utf-8-sig") as fh:
+                header = fh.readline(1024).rstrip("\r\n")
+                source = fh.readline(1024).rstrip("\r\n")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError):
+            return True
+        if header != "# 대화 스크립트" or source.casefold() != f"# 원본: {video.name}".casefold():
+            return True
+    return False
+
+
+def plan_for(video: Path, failed_videos: frozenset[Path] = frozenset()) -> str:
     """영상 1개의 다음 동작을 결정한다: transcribe | skip | retranscribe.
 
-    완성본이 있으면 스킵이 기본이지만, 검증 FAIL로 기록된 stem은 덮어쓰기 재변환 대상이다.
+    같은 원본 경로의 검증 FAIL만 재변환한다.
     """
     if not is_complete(video):
         return PLAN_TRANSCRIBE
-    if video.stem in failed_stems:
+    if video in failed_videos:
         return PLAN_RETRANSCRIBE
     return PLAN_SKIP
 

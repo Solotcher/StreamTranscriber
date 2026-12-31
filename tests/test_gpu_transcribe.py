@@ -1,6 +1,8 @@
 """transcribe_video_gpu 통합 테스트 — 하위 단계는 monkeypatch stub, 파일 시스템 계약을 핀다."""
 
 import json
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -22,7 +24,7 @@ def make_video(tmp_path):
 def patch_happy_engine(monkeypatch, tmp_path, segments):
     import whisper_cpp_engine as eng
 
-    def fake_extract(video, out_wav):
+    def fake_extract(video, out_wav, cancel_event=None):
         out_wav.write_bytes(b"RIFF")
         return 10.0, True
 
@@ -78,6 +80,39 @@ def test_cancel_leaves_part_and_no_txt(tmp_path, monkeypatch):
     assert not transcript_path_for(video).exists()
 
 
+@pytest.mark.parametrize("stage", ["extract", "cli"])
+def test_ts_cancel_cleanup(tmp_path, monkeypatch, stage):
+    import whisper_cpp_engine as eng
+
+    video = tmp_path / "긴 방송.ts"
+    video.touch()
+    stop = threading.Event()
+    created = []
+
+    def extract(src, wav, cancel_event=None):
+        created.append(wav)
+        wav.write_bytes(b"RIFF")
+        if stage == "extract":
+            stop.set()
+            if cancel_event is not None and cancel_event.is_set():
+                raise KeyboardInterrupt("오디오 추출 취소")
+        return 2.0, True
+
+    def run(cli, args, **kwargs):
+        assert stage == "cli", "추출 취소 뒤에는 CLI를 실행하면 안 됨"
+        assert Path(args[args.index("-f") + 1]).is_file()
+        stop.set()
+        raise eng.VulkanCancelledError("취소")
+
+    monkeypatch.setattr(eng, "extract_audio_to_wav", extract)
+    monkeypatch.setattr(eng, "_ensure_model", lambda *args: None)
+    monkeypatch.setattr(eng, "run_whisper_cli", run)
+    outcome = transcribe_video_gpu(video, "large-v3-q5_0", "ko", "cli", cancel_event=stop)
+    assert outcome.cancelled and partial_path_for(video).is_file()
+    assert not transcript_path_for(video).exists()
+    assert len(created) == 1 and not created[0].parent.exists()
+
+
 def test_engine_error_propagates(tmp_path, monkeypatch):
     import whisper_cpp_engine as eng
 
@@ -115,7 +150,7 @@ def test_corrupt_json_becomes_vulkan_error(tmp_path, monkeypatch):
             fh.write("{not json")
         return prefix + ".json"
 
-    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w: (10.0, True))
+    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w, **kwargs: (10.0, True))
     monkeypatch.setattr(eng, "download_model", lambda *a, **k: None)
     monkeypatch.setattr(eng, "run_whisper_cli", fake_run_corrupt)
     with pytest.raises(eng.VulkanTranscribeError):
@@ -135,8 +170,6 @@ def test_popen_oserror_becomes_vulkan_error(tmp_path):
 
 def test_cancel_during_download_reports_cancelled(tmp_path, monkeypatch):
     """리뷰 파인딩 2 — 다운로드 중 취소는 '실패'가 아니라 취소 계약(.part 보존)으로 처리된다."""
-    import threading
-
     import whisper_cpp_engine as eng
 
     patch_happy_engine(monkeypatch, tmp_path, [(0.0, "안녕")])
@@ -176,7 +209,7 @@ def test_invalid_utf8_json_completes_with_replacement(tmp_path, monkeypatch):
             fh.write(payload)
         return prefix + ".json"
 
-    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w: (10.0, True))
+    monkeypatch.setattr(eng, "extract_audio_to_wav", lambda v, w, **kwargs: (10.0, True))
     monkeypatch.setattr(eng, "download_model", lambda *a, **k: None)
     monkeypatch.setattr(eng, "run_whisper_cli", fake_run_invalid_utf8)
     video = make_video(tmp_path)
@@ -264,16 +297,10 @@ def test_temp_wav_is_cleaned_up(tmp_path, monkeypatch):
     created: list = []
     real_extract = eng.extract_audio_to_wav
 
-    def spy_extract(video, out_wav):
+    def spy_extract(video, out_wav, **kwargs):
         created.append(out_wav.parent)
-        return real_extract(video, out_wav)
+        return real_extract(video, out_wav, **kwargs)
 
-    # extract는 stub이므로 실제 임시 디렉터리 정리 검증은 work_dir 후보 폴더 스캔으로 대신한다
     monkeypatch.setattr(eng, "extract_audio_to_wav", spy_extract)
     transcribe_video_gpu(make_video(tmp_path), "large-v3-q5_0", "ko", "cli")
-    # st-gpu- 접두 임시 디렉터리가 남아 있지 않아야 한다
-    import tempfile
-    leftovers = [
-        p for p in __import__("pathlib").Path(tempfile.gettempdir()).glob("st-gpu-*")
-    ]
-    assert leftovers == []
+    assert len(created) == 1 and not created[0].exists()
