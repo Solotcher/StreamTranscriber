@@ -159,7 +159,41 @@ def test_on_drop_reports_excluded_count(tmp_path):
     FakeApp.root.tk = types.SimpleNamespace(splitlist=lambda data: (str(txt),))
     gui_app.TranscriberApp._on_drop(FakeApp(), str(txt))
     assert added == []
-    assert logs == ["드래그 제외: mp4 아님 1개"]
+    assert len(logs) == 1 and "제외" in logs[0] and "1개" in logs[0] and "MP4/TS" not in logs[0]
+
+
+def test_mixed_drop_and_picker(tmp_path, monkeypatch, media_files):
+    """혼합 선택 순서와 재추가 방지. 모든 파일 필터로 선택한 문서도 제외한다."""
+    picked = [media_files[-1], media_files[2], media_files[1]]
+    document = tmp_path / "메모.pdf"
+    document.touch()
+
+    def pick(**options):
+        assert set(options["filetypes"][0][1].split()) == {f"*{p.suffix.lower()}" for p in media_files}
+        assert options["filetypes"][-1][1] == "*.*"
+        return tuple(map(str, [document, *picked]))
+
+    monkeypatch.setattr(gui_app.filedialog, "askopenfilenames", pick)
+    monkeypatch.setattr(gui_app.filedialog, "askdirectory", lambda **kwargs: str(tmp_path))
+    monkeypatch.setattr(gui_app, "probe_duration", lambda video: 60)
+
+    class FakeApp:
+        root = FakeTk()
+        worker = None
+        rows: list = []
+        _add_files = gui_app.TranscriberApp._add_files
+        _refresh_tree = staticmethod(lambda: None)
+        _log = staticmethod(lambda msg: None)
+
+    app = FakeApp()
+    app.root.tk = types.SimpleNamespace(splitlist=lambda data: (str(tmp_path),))
+    gui_app.TranscriberApp._on_add_files(app)
+    assert [row.video for row in app.rows] == picked
+    expected = picked + sorted(set(media_files) - set(picked))
+    gui_app.TranscriberApp._on_add_folder(app)
+    assert [row.video for row in app.rows] == expected
+    gui_app.TranscriberApp._on_drop(app, str(tmp_path))
+    assert [row.video for row in app.rows] == expected
 
 
 def test_on_drop_survives_parse_error(tmp_path):

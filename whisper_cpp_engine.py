@@ -357,7 +357,7 @@ def transcribe_video_gpu(
 ) -> TranscribeOutcome:
     """영상 1개를 whisper.cpp Vulkan으로 전사한다 — transcriber_core.transcribe_video와 같은 계약.
 
-    MP4 → PyAV로 16kHz WAV(ASCII 임시 경로) 추출 → whisper-cli 서브프로세스 → JSON 파싱 →
+    영상·오디오 → PyAV로 16kHz WAV(ASCII 임시 경로) 추출 → whisper-cli 서브프로세스 → JSON 파싱 →
     기존 TXT 포맷 기록 → 원자적 rename. 취소 시 .part(헤더만) 보존, txt 미생성.
     VulkanTranscribeError는 그대로 전파한다(호출부 폴백 정책 소비 — 스펙 §6).
     """
@@ -366,7 +366,12 @@ def transcribe_video_gpu(
     work_dir = Path(tempfile.mkdtemp(prefix="st-gpu-"))
     try:
         wav_path = work_dir / "audio.wav"
-        duration_sec, audio_complete = extract_audio_to_wav(video, wav_path)
+        try:
+            duration_sec, audio_complete = extract_audio_to_wav(video, wav_path, cancel_event=cancel_event)
+        except KeyboardInterrupt:
+            if cancel_event is None or not cancel_event.is_set():
+                raise
+            raise VulkanCancelledError("오디오 추출 취소") from None
 
         gguf_filename, gguf_size = GGUF_MODEL_MAP[model_id]  # 미등록 id는 ValueError
         model_path = models_cache_dir() / gguf_filename
@@ -434,7 +439,8 @@ def _write_cancelled_part(
     return TranscribeOutcome(0, elapsed, duration_sec, True)
 
 
-def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, bool]:
+def extract_audio_to_wav(video: Path, out_wav: Path,
+                         cancel_event: "threading.Event | None" = None) -> tuple[float, bool]:
     """미디어 전 구간의 오디오를 16kHz 모노 s16 WAV로 추출한다 — 반환값은 (오디오 길이(초), 무결성).
 
     무결성은 손상 패킷 스킵 없이 완료되면 True — 검증이 무음 휴리스틱을 신뢰할지 결정한다.
@@ -442,11 +448,14 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, bool]:
     디코딩을 담당한다. 원본 경로(한글·이모지)는 PyAV만 접촉한다 — Review Focus 1.
     디코딩과 동시에 스트리밍 기록한다 — 6시간 오디오도 RAM에 축적되지 않는다(감사 Should).
     실패 시 예외를 그대로 전파한다(호출부에서 GPU 실패로 분류, 부분 wav는 work_dir 정리 폐기).
+    cancel_event(P15-05): 패킷 경계에서 협력 취소 — None이면 기존 동작과 동일하다.
     """
     import av
 
     container = av.open(str(video))
     try:
+        if not container.streams.audio:
+            raise ValueError("오디오 트랙이 없습니다.")
         audio_stream = container.streams.audio[0]
         resampler = av.AudioResampler(format="s16", layout="mono", rate=_WAV_TARGET_RATE)
         total_samples = 0
@@ -456,6 +465,8 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, bool]:
             wf.setsampwidth(2)
             wf.setframerate(_WAV_TARGET_RATE)
             for packet in container.demux(audio_stream):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise KeyboardInterrupt("오디오 추출 취소")  # 호출부가 분류한다
                 try:
                     frames = packet.decode()
                 except av.error.InvalidDataError:
@@ -472,6 +483,8 @@ def extract_audio_to_wav(video: Path, out_wav: Path) -> tuple[float, bool]:
     finally:
         container.close()
 
+    if not total_samples:
+        raise ValueError("읽을 수 있는 오디오 데이터가 없습니다.")
     return total_samples / _WAV_TARGET_RATE, skipped == 0
 
 

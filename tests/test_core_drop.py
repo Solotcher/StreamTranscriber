@@ -1,6 +1,4 @@
-"""plan_drop 분류 테스트 — mp4/폴더/비mp4/대소문자/빈 입력."""
-
-from pathlib import Path
+"""plan_drop 분류 테스트 — MP4·TS/폴더/기타 파일/대소문자/빈 입력."""
 
 from transcriber_core import plan_drop
 
@@ -20,6 +18,11 @@ def test_mp4_files_go_to_videos(tmp_path):
 def test_uppercase_mp4_included(tmp_path):
     plan = plan_drop([make_mp4(tmp_path, "B.MP4")])
     assert [p.name for p in plan.videos] == ["B.MP4"]
+
+
+def test_ts_files_go_to_videos(tmp_path):
+    plan = plan_drop([make_mp4(tmp_path, "c.ts"), make_mp4(tmp_path, "D.TS")])
+    assert [p.name for p in plan.videos] == ["c.ts", "D.TS"]  # 입력 순서 유지, 대소문자 무관
 
 
 def test_folder_expands_to_inner_mp4s(tmp_path):

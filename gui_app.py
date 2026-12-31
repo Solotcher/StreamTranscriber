@@ -1,4 +1,4 @@
-"""방송 스크립트 변환기 — MP4 → 한글 타임스탬프 대화 스크립트 TXT (tkinter GUI, A안 심플 큐형).
+"""방송 스크립트 변환기 — 영상·오디오 → 한글 타임스탬프 대화 스크립트 TXT (tkinter GUI, A안 심플 큐형).
 
 모든 판정 로직은 transcriber_core가 담당하고, 이 모듈은 UI 갱신만 한다.
 워커 스레드에서 위젯에 직접 접근하지 않는다 — 전부 큐 이벤트 → 메인 스레드 폴링으로 반영한다.
@@ -18,18 +18,20 @@ import ttkbootstrap
 
 import ui_theme
 from transcriber_core import (
+    MEDIA_SUFFIXES,
     MODEL_CHOICES,
     PLAN_RETRANSCRIBE,
     PLAN_SKIP,
     TranscribeConfig,
     allow_sleep,
-    collect_mp4s,
+    collect_videos,
     collect_txts,
     format_eta,
     generate_subtitles_from_txt,
     is_complete,
     load_model,
     model_id_for,
+    output_conflict,
     plan_drop,
     prevent_sleep,
     probe_duration,
@@ -194,7 +196,7 @@ class TranscriberApp:
         self.root = root
         install_callback_exception_logging(root)  # 어떤 루트로 만들어도 콜백 예외를 기록한다
         self.rows: list[FileRow] = []
-        self.failed_stems: set[str] = set()
+        self.failed_videos: set[Path] = set()
         self.ui_queue: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
         self.worker: threading.Thread | None = None
@@ -337,23 +339,24 @@ class TranscriberApp:
     # ---------- 파일 추가 ----------
 
     def _on_add_files(self) -> None:
+        media_types = ("영상·오디오", " ".join(f"*{suffix}" for suffix in MEDIA_SUFFIXES))
         paths = filedialog.askopenfilenames(
-            title="MP4 파일 선택", filetypes=[("MP4", "*.mp4"), ("모든 파일", "*.*")]
+            title="영상·오디오 파일 선택", filetypes=[media_types, ("모든 파일", "*.*")]
         )
         if paths:
             self._add_files([Path(p) for p in paths])
 
     def _on_add_folder(self) -> None:
-        folder = filedialog.askdirectory(title="MP4 폴더 선택")
+        folder = filedialog.askdirectory(title="영상·오디오 폴더 선택")
         if not folder:
             return
         try:
-            videos = collect_mp4s(Path(folder))
+            videos = collect_videos(Path(folder))
         except FileNotFoundError:
             messagebox.showerror("오류", f"폴더가 없습니다: {folder}")
             return
         if not videos:
-            messagebox.showinfo("알림", "그 폴더에 mp4 파일이 없습니다.")
+            messagebox.showinfo("알림", "그 폴더에 지원하는 영상·오디오 파일이 없습니다.")
             return
         self._add_files(videos)
 
@@ -362,7 +365,7 @@ class TranscriberApp:
         if not selected:
             return
         self.rows = [row for i, row in enumerate(self.rows) if str(i) not in selected]
-        self.failed_stems &= {row.video.stem for row in self.rows}
+        self.failed_videos &= {row.video for row in self.rows}
         self._refresh_tree()
 
     def _on_clear_all(self) -> None:
@@ -378,7 +381,7 @@ class TranscriberApp:
         ):
             return
         self.rows = []
-        self.failed_stems = set()
+        self.failed_videos.clear()
         self._refresh_tree()
         self._log("대기열 전체 제거")
 
@@ -421,7 +424,13 @@ class TranscriberApp:
         """파일을 큐에 등록한다 — 중복 무시, 기존 완성본은 즉시 검증해 상태를 확정한다."""
         added = 0
         for video in videos:
+            if video.suffix.lower() not in MEDIA_SUFFIXES:
+                self._log(f"지원하지 않는 형식으로 추가 제외: {video.name}")
+                continue
             if any(row.video == video for row in self.rows):
+                continue
+            if output_conflict(video):
+                self._log(f"결과 충돌로 추가 제외: {video.name} — 동명 파일이나 기존 TXT·PART를 확인하세요.")
                 continue
             duration = probe_duration(video)
             status = STATUS_PENDING
@@ -438,7 +447,7 @@ class TranscriberApp:
         result = verify_transcript(transcript_path_for(video), video.stem, duration)
         if result.ok:
             return STATUS_DONE_EXISTING
-        self.failed_stems.add(video.stem)
+        self.failed_videos.add(video)
         self._log(f"기존 완성본 검증 FAIL: {video.name} — {'; '.join(result.issues)}")
         return STATUS_DONE_EXISTING_FAIL
 
@@ -475,7 +484,7 @@ class TranscriberApp:
         if self.worker is not None:
             return
         if not self.rows:
-            messagebox.showinfo("알림", "먼저 MP4를 추가하세요.")
+            messagebox.showinfo("알림", "먼저 영상이나 오디오 파일을 추가하세요.")
             return
         model_id = self._selected_model_id()  # 위젯 읽기는 메인 스레드에서만 — 워커엔 값으로 전달
         device_selection = device_id_for(self.device_combo.get())
@@ -556,7 +565,11 @@ class TranscriberApp:
         subtitle_formats: tuple[str, ...],
     ) -> None:
         """큐 1건 처리 — 장치별 엔진 분기 + 자동 폴백 정책(스펙 §6)."""
-        action = plan_for(row.video, frozenset(self.failed_stems))
+        if output_conflict(row.video):
+            self._emit(("status", index, "실패(결과 충돌)"))
+            self._emit(("log", f"결과 충돌로 건너뜀: {row.video.name} — 동명 파일이나 기존 TXT·PART를 확인하세요."))
+            return
+        action = plan_for(row.video, frozenset(self.failed_videos))
         if action == PLAN_SKIP:
             self._finish_skip_subtitles(row, subtitle_formats)
             return
@@ -636,25 +649,25 @@ class TranscriberApp:
             self._emit(("status", index, STATUS_CANCELLED))
             self._emit(("log", f"취소됨: {row.video.name} — .part 보존, 다음 실행 시 처음부터 재전사"))
             return
-        self._write_outcome_subtitles(row, outcome, subtitle_formats)
         result = verify_transcript(
             transcript_path_for(row.video), row.video.stem, outcome.duration_sec,
             audio_complete=outcome.audio_complete,
         )
         if result.ok:
-            self.failed_stems.discard(row.video.stem)
+            self._write_outcome_subtitles(row, outcome, subtitle_formats)
+            self.failed_videos.discard(row.video)
             self._emit(("status", index, STATUS_DONE_OK))
             self._emit(
                 ("log", f"완료: {row.video.name} — 세그먼트 {outcome.segment_count}개, 검증 OK")
             )
         else:
-            self.failed_stems.add(row.video.stem)
+            self.failed_videos.add(row.video)
             summary = "; ".join(result.issues)
             self._emit(("status", index, f"검증 FAIL — {summary}"))
             self._emit(("log", f"검증 FAIL: {row.video.name} — {summary}"))
 
     def _write_outcome_subtitles(self, row: FileRow, outcome: object, subtitle_formats: tuple[str, ...]) -> None:
-        """변환 성공 행 — 엔진이 준 정확한 종료 시각으로 자막을 항상 새로 기록한다.
+        """변환 성공 행 — 엔진이 준 정확한 종료 시각으로 없는 자막만 기록한다.
 
         자막 저장 실패는 행을 실패로 만들지 않는다 — TXT가 성공 계약의 본체다(스펙 §실패 처리).
         """
@@ -665,7 +678,8 @@ class TranscriberApp:
         except OSError as exc:
             self._emit(("log", f"자막 저장 실패: {row.video.name} — {exc}"))
             return
-        self._emit(("log", f"자막 저장: {row.video.name} — {', '.join(p.name for p in paths)}"))
+        saved = ", ".join(p.name for p in paths)
+        self._emit(("log", f"자막 저장: {row.video.name} — {saved or '기존 자막 유지'}"))
 
     def _finish_skip_subtitles(self, row: FileRow, subtitle_formats: tuple[str, ...]) -> None:
         """완료(기존) 행 — 기존 TXT에서 자막을 생성한다(이미 있으면 건너뜀). 상태 표는 변화 없다."""
@@ -826,11 +840,15 @@ class TranscriberApp:
         self.worker = None
         self._set_editing_enabled(True)
         self.start_btn.configure(text="변환 시작", command=self._on_start)
-        done = sum(1 for r in self.rows if r.status == STATUS_DONE_OK)
-        fails = sum(1 for r in self.rows if r.status.startswith("검증 FAIL"))
-        self.overall_bar["value"] = 100.0 if fails == 0 and done else self.overall_bar["value"]
-        self.dock_label.configure(text=f"배치 종료 — 완료 {done} / 검증 FAIL {fails}")
-        self._log(f"배치 종료 — 완료 {done} / 검증 FAIL {fails} / 전체 {len(self.rows)}")
+        statuses = [row.status for row in self.rows]
+        _, _, done = ui_theme.card_counts(statuses)
+        failed = sum(s.startswith("실패") for s in statuses)
+        invalid = sum(s.startswith(("검증 FAIL", STATUS_DONE_EXISTING_FAIL)) for s in statuses)
+        if done == len(statuses):
+            self.overall_bar["value"] = 100.0
+        summary = f"배치 종료 — 완료 {done} / 실패 {failed} / 검증 FAIL {invalid}"
+        self.dock_label.configure(text=summary)
+        self._log(f"{summary} / 전체 {len(self.rows)}")
 
     def _on_drop(self, drop_data: str) -> None:
         """드롭 이벤트 처리 — 파싱은 tk.splitlist, 분류는 plan_drop, 추가는 기존 _add_files 계약.
@@ -850,7 +868,7 @@ class TranscriberApp:
             return
         self._add_files(plan.videos)
         if plan.excluded:
-            self._log(f"드래그 제외: mp4 아님 {len(plan.excluded)}개")
+            self._log(f"드래그 제외: 지원하지 않는 파일 또는 빈 폴더 {len(plan.excluded)}개")
 
     def _log(self, message: str) -> None:
         append_app_log(message)
